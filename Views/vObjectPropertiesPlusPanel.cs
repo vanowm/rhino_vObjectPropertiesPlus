@@ -15,13 +15,15 @@ using Rhino.DocObjects;
 using Rhino.Geometry;
 using Rhino.Input;
 using Rhino.UI;
+using Rhino.UI.ObjectProperties;
 using vObjectPropertiesPlus.Helpers;
+using static vObjectPropertiesPlus.Helpers.CurveGeometry;
 
 namespace vObjectPropertiesPlus.Views;
 
 [SupportedOSPlatform("windows")]
 [System.Runtime.InteropServices.Guid("B827CFBD-288D-473A-B31F-E0D36D57F982")]
-public sealed class vObjectPropertiesPlusPanel : Panel
+public sealed partial class vObjectPropertiesPlusPanel : Panel
 {
   private const int LayerIndentSpaces = 4; // Spaces per nested layer level in the dropdown and context menu; non-negative integer.
   private const int LabelWidth = 92;
@@ -32,9 +34,11 @@ public sealed class vObjectPropertiesPlusPanel : Panel
   private const int InfoFormatDropWidth = 82;
   private const int InfoPrecisionDropWidth = 64;
   private const int RowHeight = 20;
+  private const int ScrollQuietMs = 140; // Resume expensive reads after the last wheel or scrollbar movement.
   private const string DocUnitPrefsSection = "vObjectPropertiesPlus.InfoUnits";
   private const string GeneralSectionCollapsedKey = "Panel.GeneralSectionCollapsed";
   private const string AttributesSectionCollapsedKey = "Panel.AttributesSectionCollapsed";
+  private const string AttributesSectionTitle = "Attribute User Text";
   private const string TextSectionCollapsedKey = "Panel.TextSectionCollapsed";
   private const string PictureSectionCollapsedKey = "Panel.PictureSectionCollapsed";
   private const string MeshSectionCollapsedKey = "Panel.MeshSectionCollapsed";
@@ -49,7 +53,6 @@ public sealed class vObjectPropertiesPlusPanel : Panel
   private const string NestTablesEditorHeightKey = "Panel.NestTablesEditorHeight";
   private const string SeamSectionCollapsedKey = "Panel.SeamSectionCollapsed";
   private const bool DefaultSeamSectionCollapsed = true; // true starts collapsed; false shows seam controls on the first curve selection.
-
   private readonly DropDown _typeDrop;
   private readonly TextBox _nameBox;
   private readonly DropDown _layerDrop;
@@ -116,6 +119,11 @@ public sealed class vObjectPropertiesPlusPanel : Panel
   private readonly UITimer _textContentTimer = new UITimer { Interval = 0.4 };
   private readonly Control _infoPlusSection;
   private readonly Panel _attributesSection;
+  private Label? _attributesHeader;
+  private SelectionSnapshot _scope = SelectionSnapshot.Empty;
+  private readonly SectionQueue _editorQueue;
+  private long _scrollUntil;
+  private System.Windows.Controls.ScrollViewer? _panelScroller;
   private readonly Panel _textSection;
   private readonly Panel _pictureSection;
   private readonly Panel _meshSection;
@@ -134,6 +142,7 @@ public sealed class vObjectPropertiesPlusPanel : Panel
   private readonly Button _detailsButton;
   private readonly Button _selSameButton;
   private readonly Rhino.UI.ObjectProperties.UserStringsPanelControl _attributePanel;
+  private readonly AttributeGridBinding _attributeBinding;
   private System.Windows.FrameworkElement? _nativeAttributesSection;
   private bool _attributePointerFocusPending;
   private int _attributePointerFocusGeneration;
@@ -173,15 +182,6 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     Height
   }
 
-  private class CurveInfo
-  {
-    public required Curve Curve { get; init; }
-    public required RhinoObject ParentObject { get; init; }
-    public bool IsSegment { get; init; }
-    public bool IsEdge { get; init; }
-    public int SegmentIndex { get; init; }
-  }
-
   private class SelectionItem
   {
     public RhinoObject? Object { get; init; }
@@ -207,7 +207,7 @@ public sealed class vObjectPropertiesPlusPanel : Panel
   private bool _typeDropInputTracking;
 
   private RhinoDoc? _doc;
-  private readonly List<Guid> _selectedObjectIds = new();
+  private HashSet<Guid> _drawingIds = new();
   private List<RhinoObject> _allSelectedObjects = new();
   private List<CurveInfo> _currentCurveInfos = new();
   private List<SelectionItem?> _typeDropMap = new();
@@ -261,9 +261,8 @@ public sealed class vObjectPropertiesPlusPanel : Panel
       () => _doc,
       () => SelectedRhinoObjects().ToList());
     _partDataEditor = new PartDataEditorControl(LoadPersistedEditorHeight(PartDataEditorHeightKey, 260, 120), LoadUiIcon);
-    _nestTableSummary = new NestTableSummaryControl(LoadPersistedEditorHeight(NestTablesEditorHeightKey, 120, 70), LoadUiIcon("Edit"));
+    _nestTableSummary = new NestTableSummaryControl(LoadPersistedEditorHeight(NestTablesEditorHeightKey, 120, 70), LoadUiIcon("EditNestTables"));
     _seamEditor = new SeamEditorControl(LoadUiIcon("FlipSide"));
-    _seamEditor.SetCollapsed(_seamSectionCollapsed);
 
     SetButtonIcon(_displayColorButton, "Layer");
     SetButtonIcon(_printColorButton, "Display_Display_Panel");
@@ -315,6 +314,8 @@ public sealed class vObjectPropertiesPlusPanel : Panel
       EnableEventWatchers = false,
       Height = LoadPersistedEditorHeight(AttributeEditorHeightKey, 150, 70)
     };
+    _attributeBinding = new AttributeGridBinding(_attributePanel,
+      new AttributeUserTextSync(_attributePanel, LoadUiIcon("Sync"), RefreshFromCurrentSelection));
     _nativeTextPanel = CreateNativeTextObjectPanel();
     _nativeTextPanelHost = new Panel { Visible = false };
     if (_nativeTextPanel != null)
@@ -572,15 +573,14 @@ public sealed class vObjectPropertiesPlusPanel : Panel
       value =>
       {
         SetSectionCollapsed(PartDataSectionCollapsedKey, ref _partDataSectionCollapsed, value);
-        _partDataEditor.SetActive(!value);
+        if (SyncPartDataHighlight()) _doc?.Views.Redraw();
       }, _partDataEditor.ResizeTarget, _partDataEditor.ResizeTarget, PartDataEditorHeightKey, 120);
     _partDataSection.Visible = false;
-    _seamSection = CreateFlatSection("Seam", _seamEditor, () => _seamSectionCollapsed, value =>
-    {
-      SetSectionCollapsed(SeamSectionCollapsedKey, ref _seamSectionCollapsed, value);
-      _seamEditor.SetCollapsed(value);
-    });
+    _seamSection = CreateFlatSection("Seam", _seamEditor, () => _seamSectionCollapsed,
+      value => SetSectionCollapsed(SeamSectionCollapsedKey, ref _seamSectionCollapsed, value));
     _seamSection.Visible = false;
+    _partDataEditor.RefreshRequested += RefreshFromDoc;
+    _nestTableSummary.RefreshRequested += RefreshFromDoc;
     _partDataEditor.TargetsChanged += (_, _) =>
     {
       _partDataSection.Visible = _partDataEditor.HasParts;
@@ -597,11 +597,21 @@ public sealed class vObjectPropertiesPlusPanel : Panel
       _nestTableSummary.ResizeTarget, _nestTableSummary.ResizeTarget, NestTablesEditorHeightKey, 70);
     _nestTablesSection.Visible = false;
     _nestTableSummary.TablesChanged += (_, _) => _nestTablesSection.Visible = _nestTableSummary.HasTables;
-    _attributesSection = CreateFlatSection("Attribute User Text", attributeEditorRow,
+    _attributesSection = CreateFlatSection(AttributesSectionTitle, attributeEditorRow,
       () => _attributesSectionCollapsed,
       value => SetSectionCollapsed(AttributesSectionCollapsedKey, ref _attributesSectionCollapsed, value),
-      _attributePanel, attributeEditorRow, AttributeEditorHeightKey, 70);
+      _attributePanel, attributeEditorRow, AttributeEditorHeightKey, 70,
+      captureHeader: label => _attributesHeader = label);
     _attributesSection.Visible = false;
+    _editorQueue = new SectionQueue(InPanelView, ResumeEditorAsync);
+    _editorQueue.Register(_partDataSection, _partDataEditor, _partDataEditor.Discovery, () => _partDataSectionCollapsed);
+    _editorQueue.Register(_seamSection, _seamEditor, _seamEditor.Discovery, () => _seamSectionCollapsed);
+    // Within each priority, leave the native grid's indivisible initialization until last.
+    _editorQueue.Register(_attributesSection, _attributePanel, _attributeBinding.Work, () => _attributesSectionCollapsed);
+    _partDataEditor.Discovery.PendingChanged += pending =>
+    {
+      if (!pending && SyncPartDataHighlight()) _doc?.Views.Redraw();
+    };
     _textSection = CreateFlatSection("Text", customTextSectionContent,
       () => _textSectionCollapsed,
       value => SetSectionCollapsed(TextSectionCollapsedKey, ref _textSectionCollapsed, value),
@@ -673,9 +683,11 @@ public sealed class vObjectPropertiesPlusPanel : Panel
       if (!_panelLoaded)
       {
         _panelLoaded = true;
-        RhinoDoc.SelectObjects += OnObjectsSelected;
-        RhinoDoc.DeselectObjects += OnObjectsDeselected;
-        RhinoDoc.DeselectAllObjects += OnAllObjectsDeselected;
+        NestTableGumball.SelectionRequested += RefreshFromDoc;
+        RhinoDoc.AddRhinoObject += OnModelObjectChanged;
+        RhinoDoc.DeleteRhinoObject += OnModelObjectChanged;
+        RhinoDoc.UndeleteRhinoObject += OnModelObjectChanged;
+        RhinoDoc.ReplaceRhinoObject += OnModelObjectReplaced;
         RhinoDoc.ModifyObjectAttributes += OnObjectAttributesChanged;
         RhinoDoc.LayerTableEvent += OnLayerTableChanged;
         RhinoDoc.GroupTableEvent += OnGroupTableChanged;
@@ -686,7 +698,6 @@ public sealed class vObjectPropertiesPlusPanel : Panel
       }
       _pictureEditor.Start();
       _partDataEditor.Start();
-      _partDataEditor.SetActive(!_partDataSectionCollapsed);
       _nestTableSummary.Start();
       _nestTableSummary.SetActive(!_nestTablesSectionCollapsed);
       Application.Instance.AsyncInvoke(() =>
@@ -704,9 +715,15 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     UnLoad += (_, _) =>
     {
       _panelLoaded = false;
-      RhinoDoc.SelectObjects -= OnObjectsSelected;
-      RhinoDoc.DeselectObjects -= OnObjectsDeselected;
-      RhinoDoc.DeselectAllObjects -= OnAllObjectsDeselected;
+      DetachPanelScroller();
+      _editorQueue.Cancel();
+      _seamEditor.InvalidateSelection();
+      _attributeBinding.Invalidate();
+      NestTableGumball.SelectionRequested -= RefreshFromDoc;
+      RhinoDoc.AddRhinoObject -= OnModelObjectChanged;
+      RhinoDoc.DeleteRhinoObject -= OnModelObjectChanged;
+      RhinoDoc.UndeleteRhinoObject -= OnModelObjectChanged;
+      RhinoDoc.ReplaceRhinoObject -= OnModelObjectReplaced;
       RhinoDoc.ModifyObjectAttributes -= OnObjectAttributesChanged;
       RhinoDoc.LayerTableEvent -= OnLayerTableChanged;
       RhinoDoc.GroupTableEvent -= OnGroupTableChanged;
@@ -732,43 +749,57 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     SetEmptyState();
   }
 
-  private void OnObjectsSelected(object? sender, RhinoObjectSelectionEventArgs e)
-  {
-    Log.Write("Event: SelectObjects");
-    RefreshFromDoc(e.Document);
-  }
+  private void OnModelObjectChanged(object? sender, RhinoObjectEventArgs e)
+    => InvalidateObject(e.TheObject?.Document ?? _doc, e.TheObject,
+      e.TheObject is { IsDeleted: true } deleted ? deleted.Attributes.GetGroupList() : null);
 
-  private void OnObjectsDeselected(object? sender, RhinoObjectSelectionEventArgs e)
-  {
-    Log.Write("Event: DeselectObjects");
-    RefreshFromDoc(e.Document);
-  }
+  private void OnModelObjectReplaced(object? sender, RhinoReplaceObjectEventArgs e)
+    => InvalidateObject(e.Document, e.NewRhinoObject, e.OldRhinoObject?.Attributes.GetGroupList());
 
-  private void OnAllObjectsDeselected(object? sender, RhinoDeselectAllObjectsEventArgs e)
+  private void InvalidateObject(RhinoDoc? doc, RhinoObject? obj, int[]? previousGroups = null)
   {
-    Log.Write("Event: DeselectAllObjects");
-    RefreshFromDoc(e.Document);
+    if (doc == null || doc.RuntimeSerialNumber != _doc?.RuntimeSerialNumber) return;
+    bool tracked = obj != null && IsTrackedSelectionObject(obj.Id);
+    bool refresh = _nestTableSummary.InvalidateObject(obj);
+    refresh |= _partDataEditor.InvalidateObject(obj, tracked, previousGroups);
+    if (obj == null || obj.ObjectType == ObjectType.Curve) _seamEditor.InvalidateSelection();
+    if (!_pictureEditor.IsApplying && (tracked || refresh)) RefreshFromDoc(doc);
   }
 
   private void OnObjectAttributesChanged(object? sender, RhinoModifyObjectAttributesEventArgs e)
-    => OnObjectAttributesModified(e.Document, e.RhinoObject);
+  {
+    _attributeBinding.AttributesChanged(e);
+    InvalidateObject(e.Document, e.RhinoObject, e.OldAttributes?.GetGroupList());
+    if (!_refreshFromDocPending && !_pictureEditor.IsApplying && ShouldRefreshForAttributeChange(e.RhinoObject))
+      RefreshFromDoc(e.Document);
+  }
 
   private void OnLayerTableChanged(object? sender, Rhino.DocObjects.Tables.LayerTableEventArgs e)
   {
     _layerDropItemsDirty = true;
-    if (ReferenceEquals(_doc, e.Document))
+    if (_doc?.RuntimeSerialNumber == e.Document.RuntimeSerialNumber)
+    {
+      _attributeBinding.Invalidate();
+      _seamEditor.InvalidateSelection();
+      _partDataEditor.InvalidateTargets();
+      _nestTableSummary.InvalidateTargets();
       RefreshFromDoc(e.Document);
+    }
   }
 
   private void OnGroupTableChanged(object? sender, Rhino.DocObjects.Tables.GroupTableEventArgs e)
   {
-    if (_doc?.RuntimeSerialNumber == e.Document.RuntimeSerialNumber)
-      RefreshFromDoc(e.Document);
+    if (_doc?.RuntimeSerialNumber != e.Document.RuntimeSerialNumber) return;
+    _partDataEditor.InvalidateGroup(e.GroupIndex);
+    _seamEditor.InvalidateSelection();
+    _nestTableSummary.InvalidateTargets();
+    RefreshFromDoc(e.Document);
   }
 
   private void OnDocumentOpened(object? sender, DocumentOpenEventArgs e)
   {
     _unitPrefsLoadedDocSerial = 0;
+    _seamEditor.InvalidateSelection();
     _layerDropItemsDirty = true;
     RefreshFromDoc(e.Document);
   }
@@ -776,6 +807,8 @@ public sealed class vObjectPropertiesPlusPanel : Panel
   private void OnDocumentPropertiesChanged(object? sender, DocumentEventArgs e)
   {
     _unitPrefsLoadedDocSerial = 0;
+    _seamEditor.InvalidateSelection();
+    _nestTableSummary.InvalidateTargets();
     RefreshFromDoc(e.Document);
   }
 
@@ -816,6 +849,11 @@ public sealed class vObjectPropertiesPlusPanel : Panel
 
   private void OnCommandEnded(object? sender, CommandEventArgs e)
   {
+    if (e.CommandEnglishName is "vSettings" or "vSeam" or "Undo" or "Redo")
+      _seamEditor.InvalidateSelection();
+    _partDataEditor.CommandEnded();
+    _nestTableSummary.CommandEnded();
+    _editorQueue.Schedule();
     _selSameButton.Visible = IsSelSameAvailable();
     _selSameButton.Enabled = _selSameButton.Visible && _allSelectedObjects.Count > 0;
     if (_deferredCommandRefreshDoc == null)
@@ -832,48 +870,20 @@ public sealed class vObjectPropertiesPlusPanel : Panel
 
   private void DoRefreshFromDoc(RhinoDoc doc)
   {
-    var selected = doc.Objects.GetSelectedObjects(false, false).ToList();
-    Log.Write($"DoRefreshFromDoc: GetSelectedObjects returned {selected.Count} objects");
-    
-    // Rhino omits subobject-only selections from GetSelectedObjects. Merge their
-    // parent objects even when regular objects are selected at the same time.
-    var selectedIds = selected.Select(obj => obj.Id).ToHashSet();
-    var allObjects = doc.Objects.GetObjectList(ObjectType.AnyObject);
-    int subObjCount = 0;
-    foreach (var obj in allObjects)
-    {
-      if (obj == null) continue;
-
-      var subObjects = obj.GetSelectedSubObjects();
-      if (subObjects != null && subObjects.Length > 0)
-      {
-        subObjCount++;
-        if (selectedIds.Add(obj.Id))
-          selected.Add(obj);
-        Log.Write($"DoRefreshFromDoc: Found object with {subObjects.Length} selected subobjects: {obj.Id}");
-      }
-    }
-    Log.Write($"DoRefreshFromDoc: Checked all objects, found {subObjCount} with selected subobjects");
-    
-    Log.Write($"DoRefreshFromDoc: Final selection count = {selected.Count}");
-    UpdateFromSelection(doc, selected);
-  }
-
-  private void OnObjectAttributesModified(RhinoDoc doc, RhinoObject? changedObject)
-  {
-    if (_pictureEditor.IsApplying)
-      return;
-    if (ShouldRefreshForAttributeChange(changedObject))
-    {
-      Log.Write("Event: ModifyObjectAttributes");
-      RefreshFromDoc(doc);
-    }
+    long start = Stopwatch.GetTimestamp();
+    var selected = SelectionSnapshot.Query(doc);
+    double selectionMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+    if (selectionMs >= 10)
+      Log.Write("SelectionTiming", $"selected-object query: objects={selected.Count}, total={selectionMs:0.0}ms");
+    if (doc.RuntimeSerialNumber == RhinoDoc.ActiveDoc?.RuntimeSerialNumber)
+      NestTableGumball.UpdateSelection(doc, selected);
+    UpdateSelectionControls(doc, selected);
   }
 
   private bool ShouldRefreshForAttributeChange(RhinoObject? changedObject)
   {
     if (changedObject == null)
-      return _selectedObjectIds.Count > 0 || _allSelectedObjects.Count > 0 || _focusedObjectId != Guid.Empty;
+      return _scope.Objects.Length > 0 || _allSelectedObjects.Count > 0 || _focusedObjectId != Guid.Empty;
 
     if (IsTrackedSelectionObject(changedObject.Id))
       return true;
@@ -893,26 +903,12 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     if (objectId == Guid.Empty)
       return false;
 
-    return objectId == _focusedObjectId
-      || _selectedObjectIds.Contains(objectId)
-      || _allSelectedObjects.Any(o => o.Id == objectId);
+    return objectId == _focusedObjectId || _drawingIds.Contains(objectId) || _scope.Ids.Contains(objectId);
   }
 
   private bool SelectionChanged(IReadOnlyList<RhinoObject> objectList)
   {
-    if (objectList.Count != _selectedObjectIds.Count)
-      return true;
-
-    return objectList.Any(o => !_selectedObjectIds.Contains(o.Id));
-  }
-
-  private void ResetTextContentEditState()
-  {
-    _textContentTimer.Stop();
-    _textContentUserEditing = false;
-    _textContentDirty = false;
-    _textContentBaseline = string.Empty;
-    _textContentMixed = false;
+    return objectList.Count != _scope.Ids.Count || objectList.Any(obj => !_scope.Ids.Contains(obj.Id));
   }
 
   private void RefreshForSegmentSelection(List<CurveInfo> segments, int focusedSegmentIndex = -1)
@@ -967,18 +963,15 @@ public sealed class vObjectPropertiesPlusPanel : Panel
         ? segments.Where(s => s.SegmentIndex == focusedSegmentIndex && s.ParentObject.Id == _focusedObjectId).ToList()
         : segments;
       
-      Log.Write($"RefreshForSegmentSelection: focusedSegmentIndex={focusedSegmentIndex}, _focusedObjectId={_focusedObjectId}");
-      Log.Write($"RefreshForSegmentSelection: segments.Count={segments.Count}, segmentsToMeasure.Count={segmentsToMeasure.Count}");
       
       foreach (var curveInfo in segmentsToMeasure)
       {
         var curve = curveInfo.Curve;
         if (curve != null)
         {
-          double len = curve.GetLength();
+          double len = curveInfo.Length;
           lengths.Add(len);
           totalLength += len;
-          Log.Write($"RefreshForSegmentSelection: segment index={curveInfo.SegmentIndex}, parentId={curveInfo.ParentObject.Id}, length={len}");
           
           if (curve is ArcCurve arc)
           {
@@ -991,7 +984,6 @@ public sealed class vObjectPropertiesPlusPanel : Panel
         }
       }
       
-      Log.Write($"RefreshForSegmentSelection: totalLength={totalLength}");
       
       // Get current unit systems from dropdowns
       UnitSystem totalLengthUnits = GetSelectedUnitSystem(_totalLengthUnitDrop, _doc);
@@ -1009,7 +1001,6 @@ public sealed class vObjectPropertiesPlusPanel : Panel
           : VariesText;
       SetEditableTextValue(_curveMetricBox, segmentLengthText);
       
-      Log.Write($"RefreshForSegmentSelection: _totalLengthBox.Text={_totalLengthBox.Text}, _curveMetricBox.Text={_curveMetricBox.Text}");
       
       // Show radius/diameter only for arc/circle segments
       if (radii.Count > 0)
@@ -1045,6 +1036,9 @@ public sealed class vObjectPropertiesPlusPanel : Panel
   }
 
   public void UpdateFromSelection(RhinoDoc? doc, IEnumerable<RhinoObject> objects)
+    => UpdateSelectionControls(doc, FreshObjectsFromDoc(doc, objects));
+
+  private void UpdateSelectionControls(RhinoDoc? doc, List<RhinoObject> objectList)
   {
     long refreshStart = Stopwatch.GetTimestamp();
     double setupMs = 0;
@@ -1052,17 +1046,16 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     double layersMs = 0;
     double displayModesMs = 0;
     double generalMs = 0;
+    double groupsMs = 0;
+    (double Parts, double Tables, double Seam) sections = default;
     double attributesMs = 0;
     double pictureMs = 0;
     double dropdownMs = 0;
     double textMs = 0;
     double metricsMs = 0;
-    Log.Write($"UpdateFromSelection: called, _focusedSegmentIndex={_focusedSegmentIndex}, _focusedObjectId={_focusedObjectId}");
     _doc = doc;
     EnsureDocUnitPrefsLoaded(doc);
 
-    var objectList = FreshObjectsFromDoc(doc, objects);
-    
     // Update Match and Details button states based on selection
     bool hasSelection = objectList.Count > 0;
     _matchButton.Enabled = hasSelection;
@@ -1070,10 +1063,7 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     _selSameButton.Visible = IsSelSameAvailable();
     _selSameButton.Enabled = hasSelection && _selSameButton.Visible;
 
-    // When called with the full selection (not a focused-object drill-down), save it.
-    // A full-selection call always comes in with all _selectedObjectIds matching the new list,
-    // or when we explicitly pass the full set. We detect a "restore" by checking whether
-    // the new list contains all the same IDs as _allSelectedObjects (order-independent).
+    // Dropdown focus changes the edit scope, never the actual Rhino selection.
     bool isFocusDrillDown = _focusedObjectId != Guid.Empty
       && objectList.Count == 1
       && objectList[0].Id == _focusedObjectId;
@@ -1087,12 +1077,10 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     if (!isFocusDrillDown && _focusedObjectId != Guid.Empty)
     {
       bool isSameSelectionSet = objectList.Count == _allSelectedObjects.Count
-        && objectList.All(o => _allSelectedObjects.Any(a => a.Id == o.Id));
+        && objectList.All(obj => _drawingIds.Contains(obj.Id));
       if (isSameSelectionSet)
       {
         RefreshTrackedSelectionReferences(objectList);
-        UpdateGroupDropdown(doc);
-        UpdatePartSections(doc, objectList.Where(obj => obj.Id == _focusedObjectId).ToList());
 
         if (isSegmentFocus)
         {
@@ -1113,13 +1101,14 @@ public sealed class vObjectPropertiesPlusPanel : Panel
           var freshFocused = objectList.FirstOrDefault(o => o.Id == _focusedObjectId);
           if (freshFocused != null)
           {
-            UpdateFromSelection(doc, new[] { freshFocused });
+            UpdateSelectionControls(doc, new List<RhinoObject> { freshFocused });
             return;
           }
         }
       }
     }
 
+    _scope = new SelectionSnapshot(doc, objectList);
     if (!isFocusDrillDown)
     {
       if (selectionChanged)
@@ -1130,9 +1119,7 @@ public sealed class vObjectPropertiesPlusPanel : Panel
       _allSelectedObjects = _dropdownClusters.SelectMany(c => c).ToList();
       _focusedObjectId = Guid.Empty;
       _focusedSegmentIndex = -1;
-      _selectedObjectIds.Clear();
-      foreach (var o in objectList)
-        _selectedObjectIds.Add(o.Id);
+      _drawingIds = _scope.Ids;
       _focusHighlightConduit.Clear();
       _focusHighlightConduit.Enabled = false;
       if (wasHighlighting)
@@ -1141,8 +1128,6 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     else
     {
       // Keep _allSelectedObjects intact; scope edits to focused object only.
-      _selectedObjectIds.Clear();
-      _selectedObjectIds.Add(_focusedObjectId);
       // Replace stale reference in _allSelectedObjects with the fresh one.
       if (objectList.Count == 1)
       {
@@ -1223,10 +1208,14 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     controlsMs = Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds;
     stageStart = Stopwatch.GetTimestamp();
     _nameBox.Text = CommonOrVaries(objectList, o => SafeString(o.Attributes.Name));
-    string layerText = CommonOrVaries(objectList, o => LayerName(doc, o.Attributes.LayerIndex));
+    int firstLayer = objectList[0].Attributes.LayerIndex;
+    string layerText = objectList.Any(obj => obj.Attributes.LayerIndex != firstLayer)
+      ? VariesText : LayerName(doc, firstLayer);
     _currentLayerFullPath = layerText;
+    long groupStart = Stopwatch.GetTimestamp();
     UpdateGroupDropdown(doc);
-    UpdatePartSections(doc, objectList);
+    groupsMs = Stopwatch.GetElapsedTime(groupStart).TotalMilliseconds;
+    sections = UpdatePartSections(doc, _scope);
     long fieldStart = Stopwatch.GetTimestamp();
     SetLayerDropValue(_layerDrop, doc, layerText, _layerExpandedState);
     layersMs = Stopwatch.GetElapsedTime(fieldStart).TotalMilliseconds;
@@ -1251,9 +1240,10 @@ public sealed class vObjectPropertiesPlusPanel : Panel
       GetPropertyText(o.Attributes, "Url")
       ?? GetPropertyText(o.Attributes, "m_url")
       ?? string.Empty);
-    generalMs = Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds - layersMs - displayModesMs;
+    generalMs = Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds - layersMs - displayModesMs
+      - groupsMs - sections.Parts - sections.Tables - sections.Seam;
     stageStart = Stopwatch.GetTimestamp();
-    UpdateAttributeSection(objectList);
+    UpdateAttributeSection();
     attributesMs = Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds;
     stageStart = Stopwatch.GetTimestamp();
     UpdatePictureSection(objectList);
@@ -1305,7 +1295,7 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     _diameterBox.ReadOnly = hasReadOnlyEdgeSelection;
     
     stageStart = Stopwatch.GetTimestamp();
-    PopulateTypeDropdown(doc);
+    PopulateTypeDropdown(doc, isFocusDrillDown ? null : _currentCurveInfos);
     dropdownMs = Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds;
     
     stageStart = Stopwatch.GetTimestamp();
@@ -1313,56 +1303,11 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     textMs = Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds;
 
     stageStart = Stopwatch.GetTimestamp();
-    int curveCount = 0;
-    double totalCurveLength = 0.0;
-
-    var circularRadii = new List<double>();
-    int circleCount = 0;
-    int arcCount = 0;
-    var ellipseAxes = new List<(double a, double b)>();
-    int ellipseCount = 0;
-    var polygonInfoData = new List<(int sides, double circumRadius)>();
-    int polygonCount = 0;
-    var rectangleSizes = new List<(double width, double height)>();
-    double rectangleDistanceTolerance = Math.Max((doc?.ModelAbsoluteTolerance ?? RhinoMath.SqrtEpsilon) * 2.0, 1e-8);
-    double rectangleAngleToleranceRadians = RhinoMath.ToRadians(2.0);
-    Vector3d horizontalReference = GetHorizontalReference(doc);
-
-    foreach (var curveInfo in _currentCurveInfos)
-    {
-      Curve curve = curveInfo.Curve;
-      curveCount++;
-
-      totalCurveLength += curve.GetLength();
-
-      if (curve.TryGetCircle(out Circle circle))
-      {
-        circularRadii.Add(circle.Radius);
-        circleCount++;
-      }
-      else if (curve.TryGetArc(out Arc arc))
-      {
-        circularRadii.Add(arc.Radius);
-        arcCount++;
-      }
-      else if (curve.TryGetEllipse(out Ellipse ellipse))
-      {
-        double a = Math.Max(ellipse.Radius1, ellipse.Radius2);
-        double b = Math.Min(ellipse.Radius1, ellipse.Radius2);
-        ellipseAxes.Add((a, b));
-        ellipseCount++;
-      }
-
-      if (TryGetRectangleDimensions(curve, rectangleDistanceTolerance, rectangleAngleToleranceRadians, horizontalReference, out double rectWidth, out double rectHeight))
-        rectangleSizes.Add((rectWidth, rectHeight));
-      else if (curve.TryGetPolyline(out Polyline polyPl) && polyPl.IsValid
-        && TryGetRegularPolygon(polyPl, rectangleDistanceTolerance,
-          out int polySides, out _, out _, out _, out double polyCircumR, out _))
-      {
-        polygonInfoData.Add((polySides, polyCircumR));
-        polygonCount++;
-      }
-    }
+    int curveCount = _currentCurveInfos.Count;
+    var (totalCurveLength, circularRadii, circleCount, arcCount, ellipseAxes, polygonInfoData, rectangleSizes) =
+      Measure(_currentCurveInfos, doc);
+    int ellipseCount = ellipseAxes.Count;
+    int polygonCount = polygonInfoData.Count;
 
     UnitSystem modelUnits = doc?.ModelUnitSystem ?? UnitSystem.None;
     UnitSystem totalLengthUnits = GetSelectedUnitSystem(_totalLengthUnitDrop, doc);
@@ -1373,7 +1318,6 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     _totalLengthBox.Text = curveCount == 0
       ? "-"
       : FormatInfoNumber(ConvertLength(totalCurveLength, modelUnits, totalLengthUnits), _totalLengthUnitDrop);
-    Log.Write($"UpdateFromSelection: Set _totalLengthBox.Text={_totalLengthBox.Text}");
     metricsMs = Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds;
 
     bool hasCircle = circleCount > 0;
@@ -1434,7 +1378,7 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     _curveMetricBox.Visible = showCurveMetric;
     _curveMetricUnitDrop.Visible = showCurveMetric;
 
-    bool hasNonCircularCurve = _currentCurveInfos.Any(ci => !ci.Curve.TryGetCircle(out _) && !ci.Curve.TryGetArc(out _));
+    bool hasNonCircularCurve = circularRadii.Count != curveCount;
     _curveMetricLabel.Text = hasCircle && !hasArc && !hasNonCircularCurve
       ? "Circumference"
       : hasArc && !hasCircle && !hasNonCircularCurve
@@ -1444,7 +1388,7 @@ public sealed class vObjectPropertiesPlusPanel : Panel
           : "Length";
 
     var curveLengths = _currentCurveInfos
-      .Select(ci => ConvertLength(ci.Curve.GetLength(), modelUnits, curveMetricUnits))
+      .Select(ci => ConvertLength(ci.Length, modelUnits, curveMetricUnits))
       .ToList();
 
     SetControlEnabled(_curveMetricBox, showCurveMetric && curveLengths.Count > 0);
@@ -1563,11 +1507,13 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     finally
     {
       _isUpdatingUi = false;
+      _editorQueue.Schedule();
       double totalMs = Stopwatch.GetElapsedTime(refreshStart).TotalMilliseconds;
-      if (totalMs >= 100)
+      if (totalMs >= 40)
         Log.Write("SelectionTiming", $"objects={objectList.Count}, total={totalMs:0.0}ms, "
           + $"setup={setupMs:0.0}ms, controls={controlsMs:0.0}ms, "
           + $"layers={layersMs:0.0}ms, display-modes={displayModesMs:0.0}ms, general={generalMs:0.0}ms, "
+          + $"groups={groupsMs:0.0}ms, parts={sections.Parts:0.0}ms, tables={sections.Tables:0.0}ms, seam={sections.Seam:0.0}ms, "
           + $"attributes={attributesMs:0.0}ms, picture={pictureMs:0.0}ms, "
           + $"dropdown={dropdownMs:0.0}ms, text={textMs:0.0}ms, "
           + $"metrics={metricsMs:0.0}ms");
@@ -1582,9 +1528,10 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     _allSelectedObjects.Clear();
     _focusedObjectId = Guid.Empty;
     _focusedSegmentIndex = -1;
-    _selectedObjectIds.Clear();
+    _scope = SelectionSnapshot.Empty;
+    _drawingIds = _scope.Ids;
     UpdateGroupDropdown(_doc);
-    UpdatePartSections(_doc, Array.Empty<RhinoObject>());
+    UpdatePartSections(_doc, _scope);
     _nameBox.Text = "";
     SetControlEnabled(_nameBox, false);
     _currentLayerFullPath = "-";
@@ -1626,7 +1573,6 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     _pictureEditor.Update(_doc, Array.Empty<RhinoObject>());
 
     _totalLengthBox.Text = "-";
-    Log.Write("SetEmptyState: Set _totalLengthBox.Text=-");
     SetControlEnabled(_totalLengthBox, false);
     _totalLengthNameLabel.Text = "Total length";
     _curveMetricLabel.Text = "Length";
@@ -1653,7 +1599,7 @@ public sealed class vObjectPropertiesPlusPanel : Panel
 
     _infoPlusSection.Visible = false;
     _attributesSection.Visible = false;
-    _attributePanel.SelectedObjects = Array.Empty<RhinoObject>();
+    _attributeBinding.Detach();
     _nativeTextPanelHost.Visible = false;
     _nativeDimensionLeaderPanelHost.Visible = false;
     _textSection.Visible = false;
@@ -1870,75 +1816,6 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     return brep.Faces.Count <= 1 ? "surface" : "polysurface";
   }
 
-  private static string CurveTypeName(Curve c)
-  {
-    // Circle (check before arc — circles satisfy TryGetArc too).
-    if (c.TryGetCircle(out _))
-      return "circle";
-
-    // Arc.
-    if (c.TryGetArc(out _))
-      return "arc";
-
-    // Full ellipse.
-    if (c.IsClosed && c.TryGetEllipse(out _))
-      return "ellipse";
-
-    // Polyline / line / rectangle / square.
-    if (c.TryGetPolyline(out Polyline pl) && pl.IsValid)
-    {
-      if (pl.SegmentCount == 1)
-        return "line";
-
-      if (pl.IsClosed && pl.SegmentCount == 4 && IsPolylineRectangle(pl))
-        return IsPolylineSquare(pl) ? "square" : "rectangle";
-
-      if (pl.IsClosed && pl.SegmentCount >= 3
-        && TryGetRegularPolygon(pl, RhinoMath.SqrtEpsilon * 100,
-          out _, out _, out _, out _, out _, out _))
-        return "polygon";
-
-      return "polyline";
-    }
-
-    // LineCurve fallback.
-    if (c is LineCurve)
-      return "line";
-
-    return c.IsClosed ? "closed curve" : "curve";
-  }
-
-  private static bool IsPolylineRectangle(Polyline pl)
-  {
-    // pl is closed with 4 segments; check all interior angles are 90 degrees.
-    for (int i = 0; i < 4; i++)
-    {
-      Vector3d v1 = pl[(i + 1) % 4] - pl[i];
-      Vector3d v2 = pl[(i + 2) % 4] - pl[(i + 1) % 4];
-      double len1 = v1.Length;
-      double len2 = v2.Length;
-      if (len1 < RhinoMath.SqrtEpsilon || len2 < RhinoMath.SqrtEpsilon)
-        return false;
-      double cosAngle = (v1 * v2) / (len1 * len2);
-      if (Math.Abs(cosAngle) > 1e-6)
-        return false;
-    }
-    return true;
-  }
-
-  private static bool IsPolylineSquare(Polyline pl)
-  {
-    double l0 = pl[0].DistanceTo(pl[1]);
-    double l1 = pl[1].DistanceTo(pl[2]);
-    double l2 = pl[2].DistanceTo(pl[3]);
-    double l3 = pl[3].DistanceTo(pl[0]);
-    double avg = (l0 + l1 + l2 + l3) / 4.0;
-    if (avg < RhinoMath.SqrtEpsilon)
-      return false;
-    double tol = avg * 1e-6;
-    return Math.Abs(l0 - l1) < tol && Math.Abs(l1 - l2) < tol && Math.Abs(l2 - l3) < tol;
-  }
-
   private static string Pluralize(string value, int count)
   {
     if (count == 1)
@@ -1987,23 +1864,24 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     }
 
     // Sort each cluster internally by type name.
-    foreach (var cluster in clusters)
-      cluster.Sort((a, b) => string.Compare(TypeName(a), TypeName(b), StringComparison.Ordinal));
+    for (int i = 0; i < clusters.Count; i++)
+      if (clusters[i].Count > 1)
+        clusters[i] = clusters[i].OrderBy(TypeName, StringComparer.Ordinal).ToList();
 
     // Order clusters: known clusters (seen in a previous selection) keep their
     // previous relative order; new clusters are appended at the end in document order.
-    var ordered = clusters
-      .Select((c, docIdx) => (cluster: c, docIdx, keyIdx: _clusterKeyOrder.IndexOf(ClusterKey(c))))
-      .OrderBy(t => t.keyIdx >= 0 ? t.keyIdx : int.MaxValue)
-      .ThenBy(t => t.docIdx)
-      .Select(t => t.cluster)
+    var previousOrder = new Dictionary<string, int>(_clusterKeyOrder.Count, StringComparer.Ordinal);
+    for (int i = 0; i < _clusterKeyOrder.Count; i++)
+      previousOrder.TryAdd(_clusterKeyOrder[i], i);
+    var ordered = clusters.Select(cluster => (cluster, key: ClusterKey(cluster)))
+      .OrderBy(item => previousOrder.GetValueOrDefault(item.key, int.MaxValue))
       .ToList();
 
     // Persist order for the next call.
     _clusterKeyOrder.Clear();
-    _clusterKeyOrder.AddRange(ordered.Select(ClusterKey));
+    _clusterKeyOrder.AddRange(ordered.Select(item => item.key));
 
-    return ordered;
+    return ordered.Select(item => item.cluster).ToList();
   }
 
   private static string ClusterKey(List<RhinoObject> cluster)
@@ -2124,7 +2002,7 @@ public sealed class vObjectPropertiesPlusPanel : Panel
 
   private bool SyncPartDataHighlight()
   {
-    var boundary = _panelLoaded && _focusedObjectId == Guid.Empty && !_typeDropPreviewConduit.Enabled
+    var boundary = _panelLoaded && !_partDataSectionCollapsed && _focusedObjectId == Guid.Empty && !_typeDropPreviewConduit.Enabled
       && !_groupHighlightConduit.Enabled ? _partDataEditor.FocusedPartBoundary : null;
     if (boundary == null)
     {
@@ -2143,23 +2021,27 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     return true;
   }
 
-  private static string BuildObjectDropLabel(RhinoObject obj, RhinoDoc? doc)
+  private static string BuildObjectDropLabel(RhinoObject obj, RhinoDoc? doc, CurveInfo? curveInfo)
   {
     string type = BuildTypeText(new[] { obj });
     string name = obj.Attributes.Name;
-    string info = ObjectExtraInfo(obj, doc);
+    string info = ObjectExtraInfo(obj, doc, curveInfo);
     string label = string.IsNullOrWhiteSpace(name) ? type : $"{type} \"{name}\"";
     if (info.Length > 0)
       label += $" ({info})";
     return label;
   }
 
-  private void PopulateTypeDropdown(RhinoDoc? doc)
+  private void PopulateTypeDropdown(RhinoDoc? doc, List<CurveInfo>? selectionCurves = null)
   {
     var typeItems = new List<string> { BuildTypeText(_allSelectedObjects) };
     _typeDropMap = new List<SelectionItem?> { null };
 
-    var dropdownSegments = GetInfoCurvesForSelection(_allSelectedObjects, out _)
+    var curves = selectionCurves ?? GetInfoCurvesForSelection(_allSelectedObjects, out _);
+    var curvesById = new Dictionary<Guid, CurveInfo>();
+    foreach (var info in curves)
+      if (!info.IsSegment) curvesById.TryAdd(info.ParentObject.Id, info);
+    var dropdownSegments = curves
       .Where(curveInfo => curveInfo.IsSegment)
       .GroupBy(curveInfo => curveInfo.ParentObject.Id)
       .ToDictionary(group => group.Key, group => group.ToList());
@@ -2177,7 +2059,7 @@ public sealed class vObjectPropertiesPlusPanel : Panel
         }
         else
         {
-          rows.Add((BuildObjectDropLabel(obj, doc), SelectionItem.FromObject(obj)));
+          rows.Add((BuildObjectDropLabel(obj, doc, curvesById.GetValueOrDefault(obj.Id)), SelectionItem.FromObject(obj)));
         }
       }
       if (rows.Count > 0)
@@ -2213,7 +2095,7 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     _typeDrop.SelectedIndex = focusedMapIndex > 0 ? focusedMapIndex : 0;
   }
 
-  private static string ObjectExtraInfo(RhinoObject obj, RhinoDoc? doc)
+  private static string ObjectExtraInfo(RhinoObject obj, RhinoDoc? doc, CurveInfo? curveInfo)
   {
     UnitSystem units = doc?.ModelUnitSystem ?? UnitSystem.None;
     string ua = ModelUnitAbbrev(units);
@@ -2252,7 +2134,7 @@ public sealed class vObjectPropertiesPlusPanel : Panel
       }
 
       // Length for everything else (line, polyline, ellipse, generic curve).
-      double len = crv.GetLength();
+      double len = curveInfo?.Length ?? crv.GetLength();
       if (len > 0 && !double.IsNaN(len))
       {
         string suffix = ua.Length > 0 ? " " + ua : "";
@@ -2469,9 +2351,6 @@ public sealed class vObjectPropertiesPlusPanel : Panel
         ResetTextContentEditState();
         _focusedObjectId = Guid.Empty;
         _focusedSegmentIndex = -1;
-        _selectedObjectIds.Clear();
-        foreach (var o in _allSelectedObjects)
-          _selectedObjectIds.Add(o.Id);
         _focusHighlightConduit.Clear();
         _focusHighlightConduit.Enabled = false;
         UpdateFromSelection(_doc, _allSelectedObjects);
@@ -2492,10 +2371,6 @@ public sealed class vObjectPropertiesPlusPanel : Panel
       _focusedObjectId = segment.ParentObject.Id;
       _focusedSegmentIndex = segment.SegmentIndex;
       
-      // Scope edits to focused object only
-      _selectedObjectIds.Clear();
-      _selectedObjectIds.Add(segment.ParentObject.Id);
-      
       // Highlight only the specific segment curve
       _focusHighlightConduit.SetSegment(segment.ParentObject, segment.Curve);
       _focusHighlightConduit.Enabled = true;
@@ -2509,10 +2384,6 @@ public sealed class vObjectPropertiesPlusPanel : Panel
       RhinoObject focused = selectionItem.Object!;
       _focusedObjectId = focused.Id;
       _focusedSegmentIndex = -1;
-
-      // Scope edits to focused object only.
-      _selectedObjectIds.Clear();
-      _selectedObjectIds.Add(focused.Id);
 
       // Highlight the focused object without changing Rhino's selection.
       _focusHighlightConduit.SetObject(focused);
@@ -2656,130 +2527,12 @@ public sealed class vObjectPropertiesPlusPanel : Panel
       yield break;
     }
 
-    foreach (var id in _selectedObjectIds)
+    foreach (var id in _scope.OrderedIds)
     {
       var obj = _doc.Objects.FindId(id);
       if (obj != null)
         yield return obj;
     }
-  }
-
-  private List<CurveInfo> GetInfoCurvesForSelection(IReadOnlyList<RhinoObject> objects, out bool hasSegmentSelection)
-  {
-    hasSegmentSelection = false;
-    var curveInfos = new List<CurveInfo>();
-
-    foreach (var obj in objects)
-    {
-      var selectedSubObjects = obj.GetSelectedSubObjects();
-      if (selectedSubObjects != null && selectedSubObjects.Length > 0)
-      {
-        Log.Write($"GetInfoCurvesForSelection: Object {obj.Id} has {selectedSubObjects.Length} selected subobjects");
-
-        bool addedSubcurve = false;
-        foreach (var componentIndex in selectedSubObjects)
-        {
-          Log.Write($"GetInfoCurvesForSelection: ComponentIndex Type={componentIndex.ComponentIndexType} Index={componentIndex.Index}");
-
-          if (TryGetSelectedSubcurve(obj, componentIndex, out CurveInfo? curveInfo) && curveInfo != null)
-          {
-            curveInfos.Add(curveInfo);
-            addedSubcurve = true;
-            Log.Write($"GetInfoCurvesForSelection: Added {(curveInfo.IsEdge ? "Brep edge" : "curve segment")} {componentIndex.Index}, length={curveInfo.Curve.GetLength()}");
-          }
-        }
-
-        if (addedSubcurve)
-        {
-          hasSegmentSelection = true;
-          continue;
-        }
-      }
-
-      if (obj.Geometry is Curve curve)
-      {
-        curveInfos.Add(new CurveInfo
-        {
-          Curve = curve,
-          ParentObject = obj,
-          IsSegment = false,
-          SegmentIndex = -1
-        });
-      }
-    }
-
-    return curveInfos;
-  }
-
-  private static bool TryGetSelectedSubcurve(RhinoObject obj, ComponentIndex componentIndex, out CurveInfo? curveInfo)
-  {
-    curveInfo = null;
-    if (componentIndex.Index < 0)
-      return false;
-
-    if (componentIndex.ComponentIndexType == ComponentIndexType.PolycurveSegment
-        && obj.Geometry is Curve parentCurve)
-    {
-      Curve[] segments = DuplicateSelectableSegments(parentCurve);
-      if (componentIndex.Index >= segments.Length)
-        return false;
-
-      curveInfo = new CurveInfo
-      {
-        Curve = segments[componentIndex.Index],
-        ParentObject = obj,
-        IsSegment = true,
-        SegmentIndex = componentIndex.Index
-      };
-      return true;
-    }
-
-    if (obj.Geometry is Brep brep &&
-        componentIndex.ComponentIndexType == ComponentIndexType.BrepEdge &&
-        componentIndex.Index < brep.Edges.Count)
-    {
-      Curve edgeCurve = brep.Edges[componentIndex.Index].DuplicateCurve();
-      curveInfo = new CurveInfo
-      {
-        Curve = edgeCurve,
-        ParentObject = obj,
-        IsSegment = true,
-        IsEdge = true,
-        SegmentIndex = componentIndex.Index
-      };
-      return true;
-    }
-
-    return false;
-  }
-
-  private static Curve[] DuplicateSelectableSegments(Curve curve)
-  {
-    try
-    {
-      Curve[]? segments = curve.DuplicateSegments();
-      if (segments != null && segments.Length > 0)
-        return segments;
-    }
-    catch (Exception ex)
-    {
-      Log.Write($"DuplicateSelectableSegments failed for {curve.GetType().Name}: {ex.Message}");
-    }
-
-    return Array.Empty<Curve>();
-  }
-
-  private static bool TryGetSelectableSegment(Curve curve, int segmentIndex, out Curve? segment)
-  {
-    Curve[] segments = DuplicateSelectableSegments(curve);
-    if (segmentIndex < 0 || segmentIndex >= segments.Length)
-    {
-      segment = null;
-      return false;
-    }
-
-    segment = segments[segmentIndex];
-    return true;
   }
 
   private void RefreshFromCurrentSelection()
@@ -2832,33 +2585,51 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     }
   }
 
-  private void UpdateAttributeSection(IReadOnlyList<RhinoObject> objects)
+  private void UpdateAttributeSection()
   {
-    _attributesSection.Visible = objects.Count > 0;
-    if (_doc == null)
-      return;
-
-    var selectedObjects = objects.ToArray();
-    _attributePanel.Document = _doc;
-    _attributePanel.SelectedObjects = selectedObjects;
-    _attributePanel.InitializeControls(selectedObjects);
+    _attributesSection.Visible = _scope.Objects.Length > 0;
+    if (_doc == null || _scope.Objects.Length == 0 || _attributeBinding.IsBound(_scope)) return;
+    _attributeBinding.Detach();
+    if (_attributesHeader != null) _attributesHeader.Text = AttributesSectionTitle;
+    _attributeBinding.Work.Request(BindAttributeGridAsync);
   }
 
-  private void UpdatePartSections(RhinoDoc? doc, IReadOnlyList<RhinoObject> objects)
+  private async Task BindAttributeGridAsync(Func<Task> checkpoint)
   {
-    _partDataEditor.Update(doc, objects);
-    _nestTableSummary.Update(doc, objects);
-    _seamSection.Visible = _seamEditor.Update(doc, objects);
+    var scope = _scope;
+    if (_doc == null || scope.Objects.Length == 0) return;
+    await _attributeBinding.PrepareAsync(_doc, scope, checkpoint);
+    // Native initialization cannot be paused. Give queued wheel/input events
+    // one more turn and recheck cancellation before entering Rhino's grid.
+    if (!await ResumeEditorAsync(_attributesSection)) throw new OperationCanceledException();
+    await checkpoint();
+    bool wasUpdating = _isUpdatingUi;
+    _isUpdatingUi = true;
+    try
+    {
+      int count = _attributeBinding.Bind(_doc, scope);
+      if (_attributesHeader != null) _attributesHeader.Text = $"{AttributesSectionTitle} ({count})";
+    }
+    finally { _isUpdatingUi = wasUpdating; }
+  }
+
+  private (double Parts, double Tables, double Seam) UpdatePartSections(RhinoDoc? doc, SelectionSnapshot selection)
+  {
+    long start = Stopwatch.GetTimestamp();
+    _partDataEditor.Update(doc, selection);
+    double parts = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+    start = Stopwatch.GetTimestamp();
+    _nestTableSummary.Update(doc, selection);
+    double tables = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+    start = Stopwatch.GetTimestamp();
+    _seamSection.Visible = _seamEditor.Update(doc, selection.Objects);
+    return (parts, tables, Stopwatch.GetElapsedTime(start).TotalMilliseconds);
   }
 
   private void UpdatePictureSection(IReadOnlyList<RhinoObject> objects)
   {
-    var pictureObjects = objects
-      .Where(obj => PictureEditorControl.IsPictureObject(obj)
-        && obj.RenderMaterial != null)
-      .ToList();
-    _pictureSection.Visible = pictureObjects.Count > 0;
-    _pictureEditor.Update(_doc, pictureObjects);
+    _pictureEditor.Update(_doc, objects);
+    _pictureSection.Visible = _pictureEditor.HasPictures;
   }
 
   private void RunMatchProperties()
@@ -2957,155 +2728,6 @@ public sealed class vObjectPropertiesPlusPanel : Panel
       || double.TryParse(normalizedFraction, NumberStyles.Float, CultureInfo.CurrentCulture, out value)
       || double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out value)
       || double.TryParse(t, NumberStyles.Float, CultureInfo.CurrentCulture, out value);
-  }
-
-  private static Vector3d GetHorizontalReference(RhinoDoc? doc)
-  {
-    try
-    {
-      var view = doc?.Views?.ActiveView;
-      if (view != null)
-      {
-        Vector3d axis = view.ActiveViewport.ConstructionPlane().XAxis;
-        if (axis.IsValid && axis.Unitize())
-          return axis;
-      }
-    }
-    catch
-    {
-    }
-
-    return Vector3d.XAxis;
-  }
-
-  private static bool IsPerpendicular(Vector3d a, Vector3d b, double angleToleranceRadians)
-  {
-    double angle = Vector3d.VectorAngle(a, b);
-    return Math.Abs(angle - (Math.PI * 0.5)) <= angleToleranceRadians;
-  }
-
-  private static bool IsParallel(Vector3d a, Vector3d b, double angleToleranceRadians)
-  {
-    double angle = Vector3d.VectorAngle(a, b);
-    return angle <= angleToleranceRadians || Math.Abs(angle - Math.PI) <= angleToleranceRadians;
-  }
-
-  private static bool TryGetRectangleFrame(
-    Curve curve,
-    double distanceTolerance,
-    double angleToleranceRadians,
-    Vector3d horizontalReference,
-    out Point3d center,
-    out Vector3d widthAxis,
-    out Vector3d heightAxis,
-    out double width,
-    out double height)
-  {
-    center = Point3d.Unset;
-    widthAxis = Vector3d.Unset;
-    heightAxis = Vector3d.Unset;
-    width = 0.0;
-    height = 0.0;
-
-    if (curve == null || !curve.IsClosed)
-      return false;
-
-    if (!curve.TryGetPolyline(out Polyline polyline) || !polyline.IsValid || polyline.Count < 4)
-      return false;
-
-    var points = polyline.ToList();
-    if (points.Count < 4)
-      return false;
-
-    if (points[0].DistanceTo(points[^1]) <= distanceTolerance)
-      points.RemoveAt(points.Count - 1);
-
-    if (points.Count != 4)
-      return false;
-
-    var edges = new Vector3d[4];
-    var lengths = new double[4];
-    for (int i = 0; i < 4; i++)
-    {
-      Vector3d edge = points[(i + 1) % 4] - points[i];
-      double length = edge.Length;
-      if (length <= distanceTolerance)
-        return false;
-
-      edge.Unitize();
-      edges[i] = edge;
-      lengths[i] = length;
-    }
-
-    for (int i = 0; i < 4; i++)
-    {
-      if (!IsPerpendicular(edges[i], edges[(i + 1) % 4], angleToleranceRadians))
-        return false;
-    }
-
-    if (!IsParallel(edges[0], edges[2], angleToleranceRadians) || !IsParallel(edges[1], edges[3], angleToleranceRadians))
-      return false;
-
-    double lengthTolerance = Math.Max(distanceTolerance * 10.0, 1e-6);
-    if (Math.Abs(lengths[0] - lengths[2]) > lengthTolerance || Math.Abs(lengths[1] - lengths[3]) > lengthTolerance)
-      return false;
-
-    Vector3d planeNormal = Vector3d.CrossProduct(edges[0], edges[1]);
-    if (!planeNormal.IsValid || !planeNormal.Unitize())
-      return false;
-
-    Vector3d horizontalInPlane = horizontalReference.IsValid ? horizontalReference : Vector3d.XAxis;
-    horizontalInPlane -= planeNormal * Vector3d.Multiply(horizontalInPlane, planeNormal);
-    if (!horizontalInPlane.IsValid || horizontalInPlane.Length <= RhinoMath.SqrtEpsilon || !horizontalInPlane.Unitize())
-      horizontalInPlane = edges[0];
-
-    double scoreA = Math.Abs(Vector3d.Multiply(edges[0], horizontalInPlane));
-    double scoreB = Math.Abs(Vector3d.Multiply(edges[1], horizontalInPlane));
-
-    double sideA = (lengths[0] + lengths[2]) * 0.5;
-    double sideB = (lengths[1] + lengths[3]) * 0.5;
-
-    if (scoreA >= scoreB)
-    {
-      width = sideA;
-      height = sideB;
-      widthAxis = edges[0];
-      heightAxis = edges[1];
-    }
-    else
-    {
-      width = sideB;
-      height = sideA;
-      widthAxis = edges[1];
-      heightAxis = edges[0];
-    }
-
-    center = new Point3d(
-      (points[0].X + points[1].X + points[2].X + points[3].X) * 0.25,
-      (points[0].Y + points[1].Y + points[2].Y + points[3].Y) * 0.25,
-      (points[0].Z + points[1].Z + points[2].Z + points[3].Z) * 0.25);
-
-    return true;
-  }
-
-  private static bool TryGetRectangleDimensions(
-    Curve curve,
-    double distanceTolerance,
-    double angleToleranceRadians,
-    Vector3d horizontalReference,
-    out double width,
-    out double height)
-  {
-    return TryGetRectangleFrame(
-      curve,
-      distanceTolerance,
-      angleToleranceRadians,
-      horizontalReference,
-      out _,
-      out _,
-      out _,
-      out width,
-      out height);
   }
 
   private static bool TryParseLengthDisplay(string text, DropDown unitDrop, out double value)
@@ -3710,19 +3332,6 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     return rectangles.Count == selected.Count;
   }
 
-  private static Curve BuildRectangleCurve(Point3d center, Vector3d widthAxis, Vector3d heightAxis, double width, double height)
-  {
-    double halfW = width * 0.5;
-    double halfH = height * 0.5;
-
-    Point3d p0 = center - (widthAxis * halfW) - (heightAxis * halfH);
-    Point3d p1 = center + (widthAxis * halfW) - (heightAxis * halfH);
-    Point3d p2 = center + (widthAxis * halfW) + (heightAxis * halfH);
-    Point3d p3 = center - (widthAxis * halfW) + (heightAxis * halfH);
-    var polyline = new Polyline(new[] { p0, p1, p2, p3, p0 });
-    return new PolylineCurve(polyline);
-  }
-
   private bool ApplyRectangleDimensionsToSelection(double? targetWidth, double? targetHeight)
   {
     if (_isUpdatingUi || _doc == null)
@@ -3831,23 +3440,6 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     _rectangleSideHighlightConduit.SetSegments(segments);
     _rectangleSideHighlightConduit.Enabled = true;
     _doc.Views.Redraw();
-  }
-
-  private static bool TryCreateArcWithRadius(Arc arc, double radius, out Arc resizedArc)
-  {
-    resizedArc = Arc.Unset;
-    if (!arc.IsValid || radius <= RhinoMath.ZeroTolerance)
-      return false;
-
-    // Arc is a value type — copy it and update only the radius.
-    // This preserves the plane (and its start-angle offset), angle domain, and sweep direction.
-    var candidate = arc;
-    candidate.Radius = radius;
-    if (!candidate.IsValid)
-      return false;
-
-    resizedArc = candidate;
-    return true;
   }
 
   private void ApplyCircularRadiusToSelection(double radius)
@@ -4055,104 +3647,6 @@ public sealed class vObjectPropertiesPlusPanel : Panel
       _doc.Views.Redraw();
       RefreshFromCurrentSelection();
     }
-  }
-
-  private static Curve BuildRegularPolygonCurve(Point3d center, Vector3d firstVertexDir, Vector3d normal, double circumRadius, int sides)
-  {
-    var pts = new Point3d[sides + 1];
-    double angleStep = 2.0 * Math.PI / sides;
-    for (int i = 0; i < sides; i++)
-    {
-      var v = new Vector3d(firstVertexDir);
-      v.Rotate(i * angleStep, normal);
-      pts[i] = center + v * circumRadius;
-    }
-    pts[sides] = pts[0];
-    return new PolylineCurve(pts);
-  }
-
-  private static bool TryGetRegularPolygon(
-    Polyline pl,
-    double distTol,
-    out int sides,
-    out Point3d center,
-    out Vector3d firstVertexDir,
-    out Vector3d normal,
-    out double circumRadius,
-    out double apothem)
-  {
-    sides = 0;
-    center = Point3d.Unset;
-    firstVertexDir = Vector3d.Zero;
-    normal = Vector3d.Zero;
-    circumRadius = 0;
-    apothem = 0;
-
-    if (!pl.IsValid || !pl.IsClosed)
-      return false;
-
-    int n = pl.SegmentCount;
-    if (n < 3)
-      return false;
-
-    // All segments must have equal length.
-    double len0 = pl[0].DistanceTo(pl[1]);
-    if (len0 < distTol)
-      return false;
-    double lenTol = Math.Max(distTol, len0 * 1e-4);
-    for (int i = 1; i < n; i++)
-    {
-      double li = pl[i].DistanceTo(pl[(i + 1) % n]);
-      if (Math.Abs(li - len0) > lenTol)
-        return false;
-    }
-
-    // All interior angles must equal (n-2)*180/n degrees.
-    double expectedInteriorDeg = (n - 2) * 180.0 / n;
-    double angTolDeg = 1.5;
-    for (int i = 0; i < n; i++)
-    {
-      var incoming = pl[(i + 1) % n] - pl[i];
-      var outgoing = pl[(i + 2) % n] - pl[(i + 1) % n];
-      if (!incoming.Unitize() || !outgoing.Unitize())
-        return false;
-      double cosInterior = (-incoming) * outgoing;
-      double interiorDeg = RhinoMath.ToDegrees(Math.Acos(Math.Clamp(cosInterior, -1.0, 1.0)));
-      if (Math.Abs(interiorDeg - expectedInteriorDeg) > angTolDeg)
-        return false;
-    }
-
-    // Center = mean of vertices (excluding duplicate closing vertex).
-    double cx = 0, cy = 0, cz = 0;
-    for (int i = 0; i < n; i++) { cx += pl[i].X; cy += pl[i].Y; cz += pl[i].Z; }
-    center = new Point3d(cx / n, cy / n, cz / n);
-
-    // All vertices must be equidistant from center.
-    circumRadius = center.DistanceTo(pl[0]);
-    if (circumRadius < distTol)
-      return false;
-    double radTol = Math.Max(distTol, circumRadius * 1e-4);
-    for (int i = 1; i < n; i++)
-    {
-      if (Math.Abs(center.DistanceTo(pl[i]) - circumRadius) > radTol)
-        return false;
-    }
-
-    // Normal from first two edge vectors.
-    var edge0 = pl[1] - pl[0];
-    var edge1 = pl[2] - pl[1];
-    normal = Vector3d.CrossProduct(edge0, edge1);
-    if (!normal.Unitize())
-      return false;
-
-    firstVertexDir = pl[0] - center;
-    if (!firstVertexDir.Unitize())
-      return false;
-
-    Point3d midEdge = pl[0] + (pl[1] - pl[0]) * 0.5;
-    apothem = center.DistanceTo(midEdge);
-    sides = n;
-    return true;
   }
 
   private void ApplyEditedRadius()
@@ -4482,21 +3976,6 @@ public sealed class vObjectPropertiesPlusPanel : Panel
         }
       }
     }
-  }
-
-  private static bool TryGetSegmentLength(Curve parentCurve, int segmentIndex, out double length)
-  {
-    length = 0.0;
-    if (parentCurve is PolyCurve or PolylineCurve)
-    {
-      Curve[] segments = DuplicateSelectableSegments(parentCurve);
-      if (segmentIndex < 0 || segmentIndex >= segments.Length)
-        return false;
-      length = segments[segmentIndex].GetLength();
-      return true;
-    }
-
-    return false;
   }
 
   private void ApplyEditedSegmentRadius(double targetRadius)
@@ -6167,8 +5646,9 @@ public sealed class vObjectPropertiesPlusPanel : Panel
     };
   }
 
-  private static void ConfigurePanelScroller(Scrollable scrollable)
+  private void ConfigurePanelScroller(Scrollable scrollable)
   {
+    DetachPanelScroller();
     var root = scrollable.ControlObject as System.Windows.DependencyObject;
     var native = FindVisualChild<System.Windows.Controls.ScrollViewer>(root);
     if (native == null)
@@ -6176,6 +5656,67 @@ public sealed class vObjectPropertiesPlusPanel : Panel
 
     native.HorizontalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Disabled;
     native.VerticalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Auto;
+    _panelScroller = native;
+    native.PreviewMouseWheel += OnPanelMouseWheel;
+    native.ScrollChanged += OnPanelScrollChanged;
+    native.IsVisibleChanged += OnPanelVisibilityChanged;
+    _editorQueue.Schedule();
+  }
+
+  private void DetachPanelScroller()
+  {
+    if (_panelScroller == null) return;
+    _panelScroller.PreviewMouseWheel -= OnPanelMouseWheel;
+    _panelScroller.ScrollChanged -= OnPanelScrollChanged;
+    _panelScroller.IsVisibleChanged -= OnPanelVisibilityChanged;
+    _panelScroller = null;
+  }
+
+  private void OnPanelMouseWheel(object sender, System.Windows.Input.MouseWheelEventArgs e)
+    => _scrollUntil = System.Environment.TickCount64 + ScrollQuietMs;
+
+  private void OnPanelScrollChanged(object sender, System.Windows.Controls.ScrollChangedEventArgs e)
+  {
+    if (e.VerticalChange != 0) _scrollUntil = System.Environment.TickCount64 + ScrollQuietMs;
+    _editorQueue.Schedule();
+  }
+
+  private void OnPanelVisibilityChanged(object sender, System.Windows.DependencyPropertyChangedEventArgs e)
+    => _editorQueue.Schedule();
+
+  private bool InPanelView(Control section)
+  {
+    if (_panelScroller is not { } viewport || section.ControlObject is not System.Windows.FrameworkElement element)
+      return true;
+    if (!viewport.IsVisible || !element.IsVisible) return false;
+    if (!viewport.IsAncestorOf(element)) return true;
+    double top = element.TranslatePoint(new System.Windows.Point(), viewport).Y;
+    return top < viewport.ActualHeight && top + element.ActualHeight > 0;
+  }
+
+  private bool CanLoadEditors() => _panelLoaded && !_refreshFromDocPending && _deferredCommandRefreshDoc == null
+    && _doc != null && RhinoApp.InCommand == 0 && RhinoDoc.ActiveDoc?.RuntimeSerialNumber == _doc.RuntimeSerialNumber;
+
+  private async Task<bool> ResumeEditorAsync(Control? section = null)
+  {
+    while (_panelLoaded)
+    {
+      var priority = section != null && !InPanelView(section)
+        ? System.Windows.Threading.DispatcherPriority.ApplicationIdle
+        : System.Windows.Threading.DispatcherPriority.ContextIdle;
+      await System.Windows.Threading.Dispatcher.Yield(priority);
+      if (!CanLoadEditors()) return false;
+
+      long remaining = _scrollUntil - System.Environment.TickCount64;
+      if (remaining > 0)
+        await Task.Delay((int)remaining);
+      else if (System.Windows.Input.Mouse.LeftButton == System.Windows.Input.MouseButtonState.Pressed ||
+               System.Windows.Input.Mouse.MiddleButton == System.Windows.Input.MouseButtonState.Pressed ||
+               System.Windows.Input.Mouse.RightButton == System.Windows.Input.MouseButtonState.Pressed)
+        await Task.Delay(32);
+      else return true;
+    }
+    return false;
   }
 
   private void ConfigureAttributeScrollBoundary()
@@ -6539,7 +6080,7 @@ public sealed class vObjectPropertiesPlusPanel : Panel
   private Panel CreateFlatSection(string title, Control content,
     Func<bool> getCollapsed, Action<bool> setCollapsed,
     Control? resizeTarget = null, Control? resizeRow = null,
-    string? heightKey = null, int minimumHeight = 0, int rowPadding = 0)
+    string? heightKey = null, int minimumHeight = 0, int rowPadding = 0, Action<Label>? captureHeader = null)
   {
     Expander? expander = null;
     try
@@ -6554,6 +6095,8 @@ public sealed class vObjectPropertiesPlusPanel : Panel
       Log.Write($"CreateFlatSection: native expander unavailable for {title}: {ex.Message}");
     }
     expander ??= new Expander { Header = new Label { Text = title } };
+    if (captureHeader != null && expander.Header is Label header)
+      captureHeader(header);
     expander.Content = content;
     expander.Expanded = !getCollapsed();
     Control? divider = null;
@@ -6723,702 +6266,5 @@ public sealed class vObjectPropertiesPlusPanel : Panel
       apply();
       e.Handled = true;
     };
-  }
-
-  // ── Text section helpers ─────────────────────────────────────────────────
-
-  private static ToggleButton MakeToggleButton(string text, int width = 22, int height = 18)
-    => new ToggleButton { Text = text, Width = width, Height = height };
-
-  private TableRow NewTextAlignRow()
-  {
-    var row = new StackLayout
-    {
-      Orientation = Orientation.Horizontal,
-      Spacing = 2,
-      Items =
-      {
-        new StackLayoutItem(_textAlignLeftBtn, false),
-        new StackLayoutItem(_textAlignCenterBtn, false),
-        new StackLayoutItem(_textAlignRightBtn, false),
-        new StackLayoutItem(_textAlignAutoBtn, false),
-        new StackLayoutItem(new Panel { Width = 6 }, false),
-        new StackLayoutItem(_textVAlignTopBtn, false),
-        new StackLayoutItem(_textVAlignMiddleBtn, false),
-        new StackLayoutItem(_textVAlignBottomBtn, false),
-      }
-    };
-    return NewBorderedRow(new Label { Text = "Alignment", Width = LabelWidth }, row);
-  }
-
-  private TableRow NewTextStyleRow()
-  {
-    var row = new StackLayout
-    {
-      Orientation = Orientation.Horizontal,
-      Spacing = 2,
-      Items =
-      {
-        new StackLayoutItem(_textBoldBtn, false),
-        new StackLayoutItem(_textItalicBtn, false),
-        new StackLayoutItem(_textUnderlineBtn, false),
-      }
-    };
-    return NewBorderedRow(new Label { Text = "Style", Width = LabelWidth }, row);
-  }
-
-  private static DimensionStyle GetEffectiveTextDimStyle(AnnotationBase annotation, RhinoDoc? doc)
-  {
-    if (doc == null) return new DimensionStyle();
-    var baseId = annotation.DimensionStyleId != Guid.Empty ? annotation.DimensionStyleId : doc.DimStyles.Current.Id;
-    var parent = doc.DimStyles.FindId(baseId) ?? doc.DimStyles.Current;
-    return annotation.GetDimensionStyle(parent);
-  }
-
-  private static bool IsTextRelatedGeometry(GeometryBase geometry)
-  {
-    return geometry is TextEntity
-      || geometry is TextDot
-      || geometry is Leader
-      || geometry is Dimension;
-  }
-
-  private static bool SupportsTextAlignment(GeometryBase geometry)
-  {
-    return geometry is TextEntity || geometry is Leader;
-  }
-
-  private static string TextRelatedContent(GeometryBase geometry)
-  {
-    return geometry switch
-    {
-      TextDot dot when !string.IsNullOrEmpty(dot.SecondaryText) => $"{dot.Text}\n{dot.SecondaryText}",
-      TextDot dot => dot.Text ?? string.Empty,
-      Dimension dimension => dimension.TextFormula ?? dimension.PlainUserText ?? string.Empty,
-      AnnotationBase annotation => annotation.PlainText ?? string.Empty,
-      _ => string.Empty
-    };
-  }
-
-  private static void SetTextRelatedContent(GeometryBase geometry, string content)
-  {
-    switch (geometry)
-    {
-      case TextDot dot:
-        string normalized = NormalizeTextLineEndings(content);
-        int lineBreak = normalized.IndexOf('\n');
-        dot.Text = lineBreak < 0 ? normalized : normalized[..lineBreak];
-        dot.SecondaryText = lineBreak < 0 ? string.Empty : normalized[(lineBreak + 1)..];
-        break;
-      case Dimension dimension:
-        dimension.TextFormula = content;
-        break;
-      case AnnotationBase annotation:
-        annotation.PlainText = content;
-        break;
-    }
-  }
-
-  private void ApplyToTextRelatedObjects(Func<GeometryBase, bool> appliesTo,
-    Action<GeometryBase> apply, bool refresh = true)
-  {
-    if (_doc == null) return;
-    uint undoRecord = _doc.BeginUndoRecord("Properties+ Text");
-    bool changed = false;
-    try
-    {
-      foreach (var obj in SelectedRhinoObjects())
-      {
-        if (!appliesTo(obj.Geometry)) continue;
-        var duplicate = obj.Geometry.Duplicate();
-        if (duplicate == null) continue;
-        apply(duplicate);
-        if (_doc.Objects.Replace(obj.Id, duplicate, false)) changed = true;
-      }
-    }
-    finally
-    {
-      if (undoRecord != 0) _doc.EndUndoRecord(undoRecord);
-    }
-    if (changed)
-    {
-      if (_focusHighlightConduit.Enabled && _focusedObjectId != Guid.Empty)
-      {
-        var fresh = _doc.Objects.FindId(_focusedObjectId);
-        if (fresh != null) _focusHighlightConduit.SetObject(fresh);
-      }
-      _doc.Views.Redraw();
-      if (refresh)
-        RefreshFromCurrentSelection();
-    }
-  }
-
-  private static Control? CreateNativeTextObjectPanel()
-  {
-    try
-    {
-      var assembly = Assembly.Load(new AssemblyName("Rhino.UI"));
-      Type? panelType = assembly.GetType("Rhino.UI.Controls.RTextObjectPanel");
-      var panel = panelType == null
-        ? null
-        : Activator.CreateInstance(panelType, false, true, false) as Control;
-      if (panel == null)
-        return null;
-
-      foreach (string methodName in new[]
-      {
-        "EnableAnnotationStyleUI",
-        "EnableMaskUI",
-        "EnableModelSpaceScaleUI",
-        "EnableTextFieldUI",
-        "EnableUnderlineUI"
-      })
-      {
-        panelType!.GetMethod(methodName, BindingFlags.Public | BindingFlags.Instance)
-          ?.Invoke(panel, new object[] { true });
-      }
-      return panel;
-    }
-    catch (Exception ex)
-    {
-      Log.Write($"CreateNativeTextObjectPanel failed: {ex}");
-      return null;
-    }
-  }
-
-  private static (string Key, string PanelTypeName, string ViewModelTypeName,
-    Type ArrayElementType, object[] PanelArguments)? NativeDimensionLeaderPanelSpec(
-      IReadOnlyList<RhinoObject> objects)
-  {
-    if (objects.Count == 0)
-      return null;
-
-    bool useV9 = RhinoApp.Version.Major >= 9;
-    if (objects.All(obj => obj is LinearDimensionObject))
-      return (useV9 ? "LinearDimensionV9" : "LinearDimension",
-        useV9 ? "Rhino.UI.Controls.LinearDimensionV9Panel" : "Rhino.UI.Controls.LinearDimensionPanel",
-        useV9 ? "Rhino.UI.ViewModels.LinearDimensionV9ViewModel" : "Rhino.UI.ViewModels.LinearDimensionViewModel",
-        typeof(LinearDimensionObject), new object[] { true });
-    if (objects.All(obj => obj is AngularDimensionObject))
-      return (useV9 ? "AngularDimensionV9" : "AngularDimension",
-        useV9 ? "Rhino.UI.Controls.AngularDimensionV9Panel" : "Rhino.UI.Controls.AngularDimensionPanel",
-        useV9 ? "Rhino.UI.ViewModels.AngularDimensionV9ViewModel" : "Rhino.UI.ViewModels.AngularDimensionViewModel",
-        typeof(AngularDimensionObject), new object[] { true });
-    if (objects.All(obj => obj is RadialDimensionObject))
-      return (useV9 ? "RadialDimensionV9" : "RadialDimension",
-        useV9 ? "Rhino.UI.Controls.RadialDimensionV9Panel" : "Rhino.UI.Controls.RadialDimensionPanel",
-        useV9 ? "Rhino.UI.ViewModels.RadialDimensionV9ViewModel" : "Rhino.UI.ViewModels.RadialDimensionViewModel",
-        typeof(RadialDimensionObject), new object[] { true });
-    if (objects.All(obj => obj is OrdinateDimensionObject))
-      return (useV9 ? "OrdinateDimensionV9" : "OrdinateDimension",
-        useV9 ? "Rhino.UI.Controls.OrdinateDimensionV9Panel" : "Rhino.UI.Controls.OrdinateDimensionPanel",
-        useV9 ? "Rhino.UI.ViewModels.OrdinateDimensionV9ViewModel" : "Rhino.UI.ViewModels.OrdinateDimensionViewModel",
-        typeof(OrdinateDimensionObject), new object[] { true });
-    if (objects.All(obj => obj is CentermarkObject))
-      return ("CentermarkDimension",
-        "Rhino.UI.Controls.CentermarkDimensionPanel",
-        "Rhino.UI.ViewModels.CentermarkDimensionViewModel",
-        typeof(CentermarkObject), new object[] { true });
-    if (objects.All(obj => obj is LeaderObject))
-      return (useV9 ? "LeaderV9" : "Leader",
-        useV9 ? "Rhino.UI.Controls.LeaderV9Panel" : "Rhino.UI.Controls.RLeaderPanel",
-        useV9 ? "Rhino.UI.ViewModels.LeaderV9ViewModel" : "Rhino.UI.ViewModels.RLeaderViewModel",
-        typeof(AnnotationObjectBase), new object[] { false, true });
-
-    return null;
-  }
-
-  private static Control? CreateNativeDimensionLeaderPanel(
-    Assembly assembly, string panelTypeName, object[] panelArguments)
-  {
-    Type? panelType = assembly.GetType(panelTypeName);
-    var panel = panelType == null
-      ? null
-      : Activator.CreateInstance(panelType, panelArguments) as Control;
-    if (panel == null)
-      return null;
-
-    foreach (string methodName in new[]
-    {
-      "EnableAnnotationStyleUI",
-      "EnableMaskUI",
-      "EnableModelSpaceScaleUI",
-      "EnableTextFieldUI",
-      "EnableUnderlineUI"
-    })
-    {
-      panelType!.GetMethod(methodName, BindingFlags.Public | BindingFlags.Instance)
-        ?.Invoke(panel, new object[] { true });
-    }
-
-    return panel;
-  }
-
-  private bool TryUpdateNativeDimensionLeaderPanel(
-    IReadOnlyList<RhinoObject> objects, RhinoDoc? doc)
-  {
-    if (doc == null)
-      return false;
-
-    var spec = NativeDimensionLeaderPanelSpec(objects);
-    if (spec == null)
-      return false;
-
-    try
-    {
-      var assembly = Assembly.Load(new AssemblyName("Rhino.UI"));
-      if (!_nativeDimensionLeaderPanels.TryGetValue(spec.Value.Key, out Control? panel))
-      {
-        panel = CreateNativeDimensionLeaderPanel(
-          assembly, spec.Value.PanelTypeName, spec.Value.PanelArguments);
-        if (panel == null)
-          return false;
-        _nativeDimensionLeaderPanels.Add(spec.Value.Key, panel);
-      }
-
-      Type? viewModelType = assembly.GetType(spec.Value.ViewModelTypeName);
-      Type? cepType = assembly.GetType("Rhino.UI.ViewModels.Cep");
-      if (viewModelType == null || cepType == null)
-        return false;
-
-      Array annotationObjects = Array.CreateInstance(spec.Value.ArrayElementType, objects.Count);
-      for (int i = 0; i < objects.Count; i++)
-        annotationObjects.SetValue(objects[i], i);
-
-      object propertiesMode = Enum.Parse(cepType, "Properties");
-      ConstructorInfo? constructor = viewModelType
-        .GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
-        .FirstOrDefault(candidate =>
-        {
-          var parameters = candidate.GetParameters();
-          return parameters.Length == 4
-            && parameters[0].ParameterType == typeof(uint)
-            && parameters[1].ParameterType == typeof(RhinoDoc)
-            && parameters[2].ParameterType == annotationObjects.GetType()
-            && parameters[3].ParameterType == cepType;
-        });
-      object? viewModel = constructor?.Invoke(new object[] { 0u, doc, annotationObjects, propertiesMode });
-      if (viewModel == null)
-        return false;
-
-      MethodInfo? setDataContext = panel.GetType()
-        .GetMethods(BindingFlags.Public | BindingFlags.Instance)
-        .FirstOrDefault(method => method.Name == "SetDataContext"
-          && method.GetParameters().Length == 1
-          && method.GetParameters()[0].ParameterType.IsInstanceOfType(viewModel));
-      if (setDataContext != null)
-        setDataContext.Invoke(panel, new[] { viewModel });
-      else
-        panel.DataContext = viewModel;
-
-      (_nativeDimensionLeaderViewModel as IDisposable)?.Dispose();
-      _nativeDimensionLeaderViewModel = viewModel;
-      if (!ReferenceEquals(_nativeDimensionLeaderPanelContent.Content, panel))
-        _nativeDimensionLeaderPanelContent.Content = panel;
-      RestoreNativeEditorHeight(panel, "Panel.DimensionLeaderEditorHeight");
-      return true;
-    }
-    catch (Exception ex)
-    {
-      Log.Write($"TryUpdateNativeDimensionLeaderPanel failed: {ex}");
-      return false;
-    }
-  }
-
-  private bool TryUpdateNativeTextObjectPanel(IReadOnlyList<RhinoObject> objects, RhinoDoc? doc)
-  {
-    if (_nativeTextPanel == null || doc == null)
-      return false;
-
-    var textObjects = objects.OfType<TextObject>().ToList();
-    int textRelatedCount = objects.Count(obj => IsTextRelatedGeometry(obj.Geometry));
-    if (textObjects.Count == 0 || textObjects.Count != textRelatedCount)
-      return false;
-
-    // Frame and attribute updates can refresh the same title while a new line is still being entered.
-    if (_nativeTextViewModel != null && _nativeTextBoundDocSerial == doc.RuntimeSerialNumber
-      && _nativeTextBoundObjectIds.SetEquals(textObjects.Select(obj => obj.Id))
-      && _nativeTextPanel.ControlObject is System.Windows.UIElement { IsKeyboardFocusWithin: true })
-      return true;
-
-    try
-    {
-      var assembly = _nativeTextPanel.GetType().Assembly;
-      Type? viewModelType = assembly.GetType("Rhino.UI.ViewModels.RTextViewModel");
-      Type? cepType = assembly.GetType("Rhino.UI.ViewModels.Cep");
-      if (viewModelType == null || cepType == null)
-        return false;
-
-      var annotationObjects = Array.CreateInstance(typeof(AnnotationObjectBase), textObjects.Count);
-      for (int i = 0; i < textObjects.Count; i++)
-        annotationObjects.SetValue(textObjects[i], i);
-
-      object propertiesMode = Enum.Parse(cepType, "Properties");
-      ConstructorInfo? constructor = viewModelType.GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
-        .FirstOrDefault(candidate =>
-        {
-          var parameters = candidate.GetParameters();
-          return parameters.Length == 4
-            && parameters[0].ParameterType == typeof(uint)
-            && parameters[1].ParameterType == typeof(RhinoDoc)
-            && parameters[2].ParameterType == typeof(AnnotationObjectBase[])
-            && parameters[3].ParameterType == cepType;
-        });
-      object? viewModel = constructor?.Invoke(new object[] { 0u, doc, annotationObjects, propertiesMode });
-      if (viewModel == null)
-        return false;
-
-      MethodInfo? setDataContext = _nativeTextPanel.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
-        .FirstOrDefault(method => method.Name == "SetDataContext" && method.GetParameters().Length == 1);
-      if (setDataContext != null)
-        setDataContext.Invoke(_nativeTextPanel, new[] { viewModel });
-      else
-        _nativeTextPanel.DataContext = viewModel;
-
-      (_nativeTextViewModel as IDisposable)?.Dispose();
-      _nativeTextViewModel = viewModel;
-      _nativeTextBoundDocSerial = doc.RuntimeSerialNumber;
-      _nativeTextBoundObjectIds.Clear();
-      _nativeTextBoundObjectIds.UnionWith(textObjects.Select(obj => obj.Id));
-      RestoreNativeEditorHeight(_nativeTextPanel, NativeTextEditorHeightKey);
-      return true;
-    }
-    catch (Exception ex)
-    {
-      Log.Write($"TryUpdateNativeTextObjectPanel failed: {ex}");
-      return false;
-    }
-  }
-
-  private void UpdateTextSection(List<RhinoObject> objectList, RhinoDoc? doc)
-  {
-    var textGeometries = objectList
-      .Select(o => o.Geometry)
-      .Where(IsTextRelatedGeometry)
-      .ToList();
-    bool hasText = textGeometries.Count > 0;
-    bool useNativeTextPanel = hasText && TryUpdateNativeTextObjectPanel(objectList, doc);
-    bool useNativeDimensionLeaderPanel = hasText
-      && !useNativeTextPanel
-      && TryUpdateNativeDimensionLeaderPanel(objectList, doc);
-    _nativeTextPanelHost.Visible = useNativeTextPanel;
-    _nativeDimensionLeaderPanelHost.Visible = useNativeDimensionLeaderPanel;
-    if (!useNativeDimensionLeaderPanel && _nativeDimensionLeaderViewModel != null)
-    {
-      (_nativeDimensionLeaderViewModel as IDisposable)?.Dispose();
-      _nativeDimensionLeaderViewModel = null;
-    }
-    _textSection.Visible = hasText && !useNativeTextPanel && !useNativeDimensionLeaderPanel;
-    if (!hasText || useNativeTextPanel || useNativeDimensionLeaderPanel)
-    {
-      ResetTextContentEditState();
-      return;
-    }
-
-    bool prevUpdatingUi = _isUpdatingUi;
-    _isUpdatingUi = true;
-    try
-    {
-      var annotations = textGeometries.OfType<AnnotationBase>().ToList();
-      var textDots = textGeometries.OfType<TextDot>().ToList();
-      var fontNames = textGeometries.Select(geometry => geometry switch
-      {
-        TextDot dot => dot.FontFace ?? string.Empty,
-        AnnotationBase annotation => annotation.FirstCharFont?.EnglishFamilyName
-          ?? annotation.Font?.EnglishFamilyName
-          ?? string.Empty,
-        _ => string.Empty
-      }).Distinct().ToList();
-      string fontKey = fontNames.Count == 1 ? fontNames[0] : "";
-      _textFontDrop.SelectedKey = fontKey;
-      SetControlEnabled(_textFontDrop, true);
-
-      var modelUnits = doc?.ModelUnitSystem ?? UnitSystem.None;
-      var units = GetSelectedUnitSystem(_textHeightUnitDrop, doc);
-      bool dotsOnly = textDots.Count == textGeometries.Count;
-      bool annotationsOnly = annotations.Count == textGeometries.Count;
-      _textHeightLabel.Text = dotsOnly ? "Font size" : "Height";
-      _textHeightUnitDrop.Visible = !dotsOnly;
-      _textHeightUnitDrop.Enabled = annotationsOnly;
-      _textHeightStepper.Enabled = dotsOnly || annotationsOnly;
-      _textHeightStepper.DecimalPlaces = dotsOnly ? 0 : 4;
-      _textHeightStepper.Increment = dotsOnly ? 1 : 0.1;
-
-      var heights = dotsOnly
-        ? textDots.Select(dot => (double)dot.FontHeight).ToList()
-        : annotationsOnly
-          ? annotations.Select(annotation =>
-          {
-            double height = annotation.TextHeight;
-            if (height <= 0) height = GetEffectiveTextDimStyle(annotation, doc).TextHeight;
-            return ConvertLength(height, modelUnits, units);
-          }).ToList()
-          : new List<double>();
-      bool heightsSame = heights.Count > 0 && heights.All(h => RhinoMath.EpsilonEquals(h, heights[0], RhinoMath.SqrtEpsilon));
-      if (!_textHeightUserEditing)
-        _textHeightStepper.Value = heightsSame ? heights[0] : 0;
-
-      var alignmentGeometries = textGeometries.Where(SupportsTextAlignment).ToList();
-      bool hasAlignment = alignmentGeometries.Count > 0;
-      var hAligns = alignmentGeometries.Select(geometry => geometry switch
-      {
-        TextEntity text => text.TextHorizontalAlignment,
-        Leader leader => leader.LeaderTextHorizontalAlignment,
-        _ => TextHorizontalAlignment.Auto
-      }).Distinct().ToList();
-      SetControlEnabled(_textAlignLeftBtn, hasAlignment);
-      SetControlEnabled(_textAlignCenterBtn, hasAlignment);
-      SetControlEnabled(_textAlignRightBtn, hasAlignment);
-      SetControlEnabled(_textAlignAutoBtn, hasAlignment);
-      _textAlignLeftBtn.Checked = hAligns.Count == 1 && hAligns[0] == TextHorizontalAlignment.Left;
-      _textAlignCenterBtn.Checked = hAligns.Count == 1 && hAligns[0] == TextHorizontalAlignment.Center;
-      _textAlignRightBtn.Checked = hAligns.Count == 1 && hAligns[0] == TextHorizontalAlignment.Right;
-      _textAlignAutoBtn.Checked = hAligns.Count == 1 && hAligns[0] == TextHorizontalAlignment.Auto;
-      _textContentArea.TextAlignment = hAligns.Count == 1 && hAligns[0] == TextHorizontalAlignment.Center
-        ? TextAlignment.Center
-        : hAligns.Count == 1 && hAligns[0] == TextHorizontalAlignment.Right
-          ? TextAlignment.Right
-          : TextAlignment.Left;
-
-      var vAligns = alignmentGeometries.Select(geometry => geometry switch
-      {
-        TextEntity text => text.TextVerticalAlignment,
-        Leader leader => leader.LeaderTextVerticalAlignment,
-        _ => TextVerticalAlignment.Middle
-      }).Distinct().ToList();
-      SetControlEnabled(_textVAlignTopBtn, hasAlignment);
-      SetControlEnabled(_textVAlignMiddleBtn, hasAlignment);
-      SetControlEnabled(_textVAlignBottomBtn, hasAlignment);
-      _textVAlignTopBtn.Checked = vAligns.Count == 1 && vAligns[0] == TextVerticalAlignment.Top;
-      _textVAlignMiddleBtn.Checked = vAligns.Count == 1 && vAligns[0] == TextVerticalAlignment.Middle;
-      _textVAlignBottomBtn.Checked = vAligns.Count == 1 && vAligns[0] == TextVerticalAlignment.Bottom;
-
-      bool hasStyle = annotations.Count > 0;
-      SetControlEnabled(_textBoldBtn, hasStyle);
-      SetControlEnabled(_textItalicBtn, hasStyle);
-      SetControlEnabled(_textUnderlineBtn, hasStyle);
-      _textAlignStylePanel.Visible = hasAlignment || hasStyle;
-      var bolds = annotations.Select(annotation => annotation.IsAllBold()).Distinct().ToList();
-      var italics = annotations.Select(annotation => annotation.IsAllItalic()).Distinct().ToList();
-      var underlines = annotations.Select(annotation => annotation.IsAllUnderlined()).Distinct().ToList();
-      _textBoldBtn.Checked = bolds.Count == 1 && bolds[0];
-      _textItalicBtn.Checked = italics.Count == 1 && italics[0];
-      _textUnderlineBtn.Checked = underlines.Count == 1 && underlines[0];
-
-      bool tb = bolds.Count == 1 && bolds[0];
-      bool ti = italics.Count == 1 && italics[0];
-      bool tu = underlines.Count == 1 && underlines[0];
-      string tf = fontKey.Length > 0 ? fontKey : new Eto.Drawing.Font(SystemFont.Default).FamilyName;
-      var ts = (tb ? FontStyle.Bold : FontStyle.None) | (ti ? FontStyle.Italic : FontStyle.None);
-      _textContentArea.Font = new Eto.Drawing.Font(tf, 9f, ts, tu ? FontDecoration.Underline : FontDecoration.None);
-
-      UpdateTextContentValue(textGeometries);
-    }
-    finally
-    {
-      _isUpdatingUi = prevUpdatingUi;
-    }
-  }
-
-  private void UpdateTextContentValue(IReadOnlyList<GeometryBase> textGeometries)
-  {
-    var contents = textGeometries.Select(geometry => NormalizeTextLineEndings(TextRelatedContent(geometry)))
-      .Distinct(StringComparer.Ordinal).ToList();
-    string contentText = contents.Count == 1 ? contents[0] : VariesText;
-    if (TextContentEquivalent(_textContentArea.Text ?? "", contentText))
-      _textContentDirty = false;
-    // Rhino may omit an unfinished trailing paragraph after the debounce commit; keep the editor draft until blur.
-    if (_textContentUserEditing)
-      return;
-
-    _textContentBaseline = contentText;
-    _textContentMixed = contents.Count > 1;
-    _textContentDirty = false;
-    _textContentTimer.Stop();
-    SetTextAreaTextPreservingSelection(_textContentArea, contentText);
-  }
-
-  private static void SetTextAreaTextPreservingSelection(TextArea textArea, string text)
-  {
-    if (textArea.Text == text) return;
-
-    var oldSelection = textArea.Selection;
-    int oldCaret = textArea.CaretIndex;
-    textArea.Text = text;
-
-    int maxIndex = Math.Max(0, text.Length);
-    int selectionStart = Math.Min(Math.Max(oldSelection.Start, 0), maxIndex);
-    int selectionEnd = Math.Min(Math.Max(oldSelection.End, 0), maxIndex);
-
-    if (selectionStart > selectionEnd)
-    {
-      int temp = selectionStart;
-      selectionStart = selectionEnd;
-      selectionEnd = temp;
-    }
-
-    textArea.Selection = new Range<int>(selectionStart, selectionEnd);
-    textArea.CaretIndex = Math.Min(Math.Max(oldCaret, 0), maxIndex);
-  }
-
-  private void OnTextContentGotFocus()
-  {
-    _textContentUserEditing = true;
-    if (_textContentMixed && TextContentEquivalent(_textContentArea.Text ?? "", _textContentBaseline))
-      _textContentArea.SelectAll();
-  }
-
-  private void OnTextContentChanged()
-  {
-    if (_isUpdatingUi)
-      return;
-
-    _textContentDirty = !TextContentEquivalent(_textContentArea.Text ?? "", _textContentBaseline);
-    _textContentTimer.Stop();
-    if (!_textContentDirty)
-      return;
-
-    _lastUserEditMs = System.Environment.TickCount64;
-    _textContentUserEditing = true;
-    _textContentTimer.Start();
-  }
-
-  private void OnTextContentLostFocus()
-  {
-    if (_isUpdatingUi)
-      return;
-
-    _textContentTimer.Stop();
-    ApplyTextContent();
-    _textContentUserEditing = false;
-    _textContentDirty = false;
-  }
-
-  private static bool TextContentEquivalent(string a, string b)
-  {
-    return string.Equals(NormalizeTextLineEndings(a), NormalizeTextLineEndings(b), StringComparison.Ordinal);
-  }
-
-  private static string NormalizeTextLineEndings(string text)
-  {
-    return text.Replace("\r\n", "\n").Replace('\r', '\n');
-  }
-
-  private void ApplyTextFont()
-  {
-    if (_isUpdatingUi || _doc == null) return;
-    string face = _textFontDrop.SelectedKey ?? "";
-    if (string.IsNullOrEmpty(face)) return;
-    ApplyToTextRelatedObjects(IsTextRelatedGeometry, geometry =>
-    {
-      if (geometry is TextDot dot)
-        dot.FontFace = face;
-      else if (geometry is AnnotationBase annotation)
-        annotation.SetFacename(true, face);
-    });
-  }
-
-  private void ApplyTextHeight()
-  {
-    if (_isUpdatingUi || _doc == null) return;
-    double h = _textHeightStepper.Value;
-    if (h <= 0) return;
-    var modelUnits = _doc.ModelUnitSystem;
-    var units = GetSelectedUnitSystem(_textHeightUnitDrop, _doc);
-    var selectedTextGeometries = SelectedRhinoObjects()
-      .Select(o => o.Geometry)
-      .Where(IsTextRelatedGeometry)
-      .ToList();
-    bool dotsOnly = selectedTextGeometries.Count > 0
-      && selectedTextGeometries.All(geometry => geometry is TextDot);
-    bool annotationsOnly = selectedTextGeometries.Count > 0
-      && selectedTextGeometries.All(geometry => geometry is AnnotationBase);
-    if (!dotsOnly && !annotationsOnly) return;
-
-    // ValueChanged fires on every keystroke; refreshing here would replace a partial value.
-    if (dotsOnly)
-    {
-      int fontHeight = Math.Max(1, (int)Math.Round(h));
-      ApplyToTextRelatedObjects(geometry => geometry is TextDot,
-        geometry => ((TextDot)geometry).FontHeight = fontHeight, refresh: false);
-    }
-    else
-    {
-      double hModel = ConvertLength(h, units, modelUnits);
-      ApplyToTextRelatedObjects(geometry => geometry is AnnotationBase,
-        geometry => ((AnnotationBase)geometry).TextHeight = Math.Max(hModel, RhinoMath.ZeroTolerance),
-        refresh: false);
-    }
-  }
-
-  private void ApplyTextHAlignment(TextHorizontalAlignment alignment)
-  {
-    if (_isUpdatingUi || _doc == null) return;
-    ApplyToTextRelatedObjects(SupportsTextAlignment, geometry =>
-    {
-      if (geometry is TextEntity text)
-        text.TextHorizontalAlignment = alignment;
-      else if (geometry is Leader leader)
-        leader.LeaderTextHorizontalAlignment = alignment;
-    });
-  }
-
-  private void ApplyTextVAlignment(TextVerticalAlignment alignment)
-  {
-    if (_isUpdatingUi || _doc == null) return;
-    ApplyToTextRelatedObjects(SupportsTextAlignment, geometry =>
-    {
-      if (geometry is TextEntity text)
-        text.TextVerticalAlignment = alignment;
-      else if (geometry is Leader leader)
-        leader.LeaderTextVerticalAlignment = alignment;
-    });
-  }
-
-  private void ApplyTextBold()
-  {
-    if (_isUpdatingUi || _doc == null) return;
-    var annotations = SelectedRhinoObjects().Select(o => o.Geometry).OfType<AnnotationBase>().ToList();
-    if (annotations.Count == 0) return;
-    bool allBold = annotations.All(annotation => annotation.IsAllBold());
-    ApplyToTextRelatedObjects(geometry => geometry is AnnotationBase,
-      geometry => ((AnnotationBase)geometry).SetBold(!allBold));
-  }
-
-  private void ApplyTextItalic()
-  {
-    if (_isUpdatingUi || _doc == null) return;
-    var annotations = SelectedRhinoObjects().Select(o => o.Geometry).OfType<AnnotationBase>().ToList();
-    if (annotations.Count == 0) return;
-    bool allItalic = annotations.All(annotation => annotation.IsAllItalic());
-    ApplyToTextRelatedObjects(geometry => geometry is AnnotationBase,
-      geometry => ((AnnotationBase)geometry).SetItalic(!allItalic));
-  }
-
-  private void ApplyTextUnderline()
-  {
-    if (_isUpdatingUi || _doc == null) return;
-    var annotations = SelectedRhinoObjects().Select(o => o.Geometry).OfType<AnnotationBase>().ToList();
-    if (annotations.Count == 0) return;
-    bool allUnderlined = annotations.All(annotation => annotation.IsAllUnderlined());
-    ApplyToTextRelatedObjects(geometry => geometry is AnnotationBase,
-      geometry => ((AnnotationBase)geometry).SetUnderline(!allUnderlined));
-  }
-
-  private void ApplyTextContent()
-  {
-    if (_isUpdatingUi || _doc == null || !_textContentDirty || !_textSection.Visible) return;
-    string content = _textContentArea.Text ?? "";
-    if (TextContentEquivalent(content, _textContentBaseline))
-    {
-      _textContentDirty = false;
-      return;
-    }
-    ApplyToTextRelatedObjects(geometry => IsTextRelatedGeometry(geometry)
-        && !TextContentEquivalent(TextRelatedContent(geometry), content),
-      geometry => SetTextRelatedContent(geometry, content), refresh: false);
-    _textContentBaseline = content;
-    _textContentMixed = false;
-    _textContentDirty = false;
   }
 }

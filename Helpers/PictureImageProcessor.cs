@@ -42,53 +42,61 @@ internal static class PictureImageProcessor
     Size outputSize = BoundedOutputSize(loaded.Width, loaded.Height);
     var source = new Bitmap(outputSize.Width, outputSize.Height,
       PixelFormat.Format32bppArgb);
-    using (var graphics = Graphics.FromImage(source))
+    try
     {
-      graphics.CompositingMode = CompositingMode.SourceCopy;
-      graphics.CompositingQuality = CompositingQuality.HighQuality;
-      graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
-      graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
-      graphics.DrawImage(loaded, new Rectangle(Point.Empty, outputSize));
-    }
-    cancellationToken.ThrowIfCancellationRequested();
-    double resampleMs = stageTimer.Elapsed.TotalMilliseconds;
+      using (var graphics = Graphics.FromImage(source))
+      {
+        graphics.CompositingMode = CompositingMode.SourceCopy;
+        graphics.CompositingQuality = CompositingQuality.HighQuality;
+        graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        graphics.DrawImage(loaded, new Rectangle(Point.Empty, outputSize));
+      }
+      cancellationToken.ThrowIfCancellationRequested();
+      double resampleMs = stageTimer.Elapsed.TotalMilliseconds;
 
-    if (outputSize.Width != loaded.Width || outputSize.Height != loaded.Height)
-      Log.Write($"Picture sharpen bounded '{path}' from {loaded.Width}x{loaded.Height} "
-        + $"to {outputSize.Width}x{outputSize.Height}");
+      if (outputSize.Width != loaded.Width || outputSize.Height != loaded.Height)
+        Log.Write($"Picture sharpen bounded '{path}' from {loaded.Width}x{loaded.Height} "
+          + $"to {outputSize.Width}x{outputSize.Height}");
 
-    int clampedLevel = Math.Clamp(level, 0, 100);
-    if (clampedLevel == 0)
-    {
-      Log.Write("PictureTiming", $"Sharpness pixels: algorithm={algorithm}, level=0, "
+      int clampedLevel = Math.Clamp(level, 0, 100);
+      if (clampedLevel == 0)
+      {
+        Log.Write("PictureTiming", $"Sharpness pixels: algorithm={algorithm}, level=0, "
+          + $"input={loaded.Width}x{loaded.Height}, output={source.Width}x{source.Height}, "
+          + $"total={totalTimer.Elapsed.TotalMilliseconds:0.0}ms, load={loadMs:0.0}ms, "
+          + $"resample={resampleMs:0.0}ms");
+        return source;
+      }
+
+      stageTimer.Restart();
+      byte[] input = ReadPixels(source);
+      cancellationToken.ThrowIfCancellationRequested();
+      double readMs = stageTimer.Elapsed.TotalMilliseconds;
+      stageTimer.Restart();
+      byte[] output = algorithm switch
+      {
+        Laplacian => ApplyLaplacian(input, source.Width, source.Height, clampedLevel, cancellationToken),
+        HighPass => ApplyHighPass(input, source.Width, source.Height, clampedLevel, cancellationToken),
+        _ => ApplyUnsharpMask(input, source.Width, source.Height, clampedLevel, cancellationToken)
+      };
+      cancellationToken.ThrowIfCancellationRequested();
+      double filterMs = stageTimer.Elapsed.TotalMilliseconds;
+      stageTimer.Restart();
+      WritePixels(source, output);
+      double writeMs = stageTimer.Elapsed.TotalMilliseconds;
+      Log.Write("PictureTiming", $"Sharpness pixels: algorithm={algorithm}, level={clampedLevel}, "
         + $"input={loaded.Width}x{loaded.Height}, output={source.Width}x{source.Height}, "
         + $"total={totalTimer.Elapsed.TotalMilliseconds:0.0}ms, load={loadMs:0.0}ms, "
-        + $"resample={resampleMs:0.0}ms");
+        + $"resample={resampleMs:0.0}ms, read={readMs:0.0}ms, "
+        + $"filter={filterMs:0.0}ms, write={writeMs:0.0}ms");
       return source;
     }
-
-    stageTimer.Restart();
-    byte[] input = ReadPixels(source);
-    cancellationToken.ThrowIfCancellationRequested();
-    double readMs = stageTimer.Elapsed.TotalMilliseconds;
-    stageTimer.Restart();
-    byte[] output = algorithm switch
+    catch
     {
-      Laplacian => ApplyLaplacian(input, source.Width, source.Height, clampedLevel),
-      HighPass => ApplyHighPass(input, source.Width, source.Height, clampedLevel),
-      _ => ApplyUnsharpMask(input, source.Width, source.Height, clampedLevel)
-    };
-    cancellationToken.ThrowIfCancellationRequested();
-    double filterMs = stageTimer.Elapsed.TotalMilliseconds;
-    stageTimer.Restart();
-    WritePixels(source, output);
-    double writeMs = stageTimer.Elapsed.TotalMilliseconds;
-    Log.Write("PictureTiming", $"Sharpness pixels: algorithm={algorithm}, level={clampedLevel}, "
-      + $"input={loaded.Width}x{loaded.Height}, output={source.Width}x{source.Height}, "
-      + $"total={totalTimer.Elapsed.TotalMilliseconds:0.0}ms, load={loadMs:0.0}ms, "
-      + $"resample={resampleMs:0.0}ms, read={readMs:0.0}ms, "
-      + $"filter={filterMs:0.0}ms, write={writeMs:0.0}ms");
-    return source;
+      source.Dispose();
+      throw;
+    }
   }
 
   internal static string SharpenToTemporaryFile(string path, int level, string algorithm,
@@ -175,49 +183,73 @@ internal static class PictureImageProcessor
       Math.Max(1, (int)Math.Round(height * scale)));
   }
 
-  private static byte[] ApplyUnsharpMask(byte[] input, int width, int height, int level)
+  private static byte[] ApplyUnsharpMask(byte[] input, int width, int height, int level, CancellationToken token)
   {
-    byte[] blurred = GaussianBlur5(input, width, height);
+    byte[] horizontal = new byte[input.Length];
     byte[] output = new byte[input.Length];
-    double amount = level * 0.025;
-
-    Parallel.For(0, height, y =>
+    int stride = width * 4;
+    var options = new ParallelOptions { CancellationToken = token };
+    Parallel.For(0, height, options, y =>
     {
-      int row = y * width * 4;
-      for (int x = 0; x < width; x++)
+      int row = y * stride;
+      for (int x = 0; x < stride; x += 4)
       {
-        int offset = row + x * 4;
-        for (int channel = 0; channel < 3; channel++)
+        int left2 = row + Math.Max(x - 8, 0);
+        int left = row + Math.Max(x - 4, 0);
+        int center = row + x;
+        int right = row + Math.Min(x + 4, stride - 4);
+        int right2 = row + Math.Min(x + 8, stride - 4);
+        for (int c = 0; c < 3; c++)
+          horizontal[center + c] = (byte)((input[left2 + c] + 4 * input[left + c] + 6 * input[center + c]
+            + 4 * input[right + c] + input[right2 + c]) / 16);
+      }
+    });
+
+    double amount = level * 0.025;
+    // Keep the rounding of each blur pass, but sharpen directly from the vertical pass.
+    Parallel.For(0, height, options, y =>
+    {
+      int top2 = Math.Max(y - 2, 0) * stride;
+      int top = Math.Max(y - 1, 0) * stride;
+      int row = y * stride;
+      int bottom = Math.Min(y + 1, height - 1) * stride;
+      int bottom2 = Math.Min(y + 2, height - 1) * stride;
+      for (int x = 0; x < stride; x += 4)
+      {
+        for (int c = 0; c < 3; c++)
         {
-          double value = input[offset + channel]
-            + amount * (input[offset + channel] - blurred[offset + channel]);
-          output[offset + channel] = ClampByte(value);
+          int n = x + c;
+          int blurred = (horizontal[top2 + n] + 4 * horizontal[top + n] + 6 * horizontal[row + n]
+            + 4 * horizontal[bottom + n] + horizontal[bottom2 + n]) / 16;
+          int center = input[row + n];
+          output[row + n] = ClampByte(center + amount * (center - blurred));
         }
-        output[offset + 3] = input[offset + 3];
+        output[row + x + 3] = input[row + x + 3];
       }
     });
     return output;
   }
 
-  private static byte[] ApplyLaplacian(byte[] input, int width, int height, int level)
+  private static byte[] ApplyLaplacian(byte[] input, int width, int height, int level, CancellationToken token)
   {
     byte[] output = new byte[input.Length];
     double amount = level * 0.0125;
-
-    Parallel.For(0, height, y =>
+    int stride = width * 4;
+    Parallel.For(0, height, new ParallelOptions { CancellationToken = token }, y =>
     {
-      for (int x = 0; x < width; x++)
+      int row = y * stride;
+      int top = Math.Max(y - 1, 0) * stride;
+      int bottom = Math.Min(y + 1, height - 1) * stride;
+      for (int x = 0; x < stride; x += 4)
       {
-        int offset = PixelOffset(x, y, width);
-        for (int channel = 0; channel < 3; channel++)
+        int offset = row + x;
+        int left = row + Math.Max(x - 4, 0);
+        int right = row + Math.Min(x + 4, stride - 4);
+        for (int c = 0; c < 3; c++)
         {
-          int center = input[offset + channel];
-          int edge = 4 * center
-            - Channel(input, x - 1, y, width, height, channel)
-            - Channel(input, x + 1, y, width, height, channel)
-            - Channel(input, x, y - 1, width, height, channel)
-            - Channel(input, x, y + 1, width, height, channel);
-          output[offset + channel] = ClampByte(center + amount * edge);
+          int center = input[offset + c];
+          int edge = 4 * center - input[left + c] - input[right + c] - input[top + x + c] - input[bottom + x + c];
+          output[offset + c] = ClampByte(center + amount * edge);
         }
         output[offset + 3] = input[offset + 3];
       }
@@ -225,82 +257,35 @@ internal static class PictureImageProcessor
     return output;
   }
 
-  private static byte[] ApplyHighPass(byte[] input, int width, int height, int level)
+  private static byte[] ApplyHighPass(byte[] input, int width, int height, int level, CancellationToken token)
   {
     byte[] output = new byte[input.Length];
     double amount = level * 0.02;
-
-    Parallel.For(0, height, y =>
+    int stride = width * 4;
+    Parallel.For(0, height, new ParallelOptions { CancellationToken = token }, y =>
     {
-      for (int x = 0; x < width; x++)
+      int row = y * stride;
+      int top = Math.Max(y - 1, 0) * stride;
+      int bottom = Math.Min(y + 1, height - 1) * stride;
+      for (int x = 0; x < stride; x += 4)
       {
-        int offset = PixelOffset(x, y, width);
-        for (int channel = 0; channel < 3; channel++)
+        int offset = row + x;
+        int left = Math.Max(x - 4, 0);
+        int right = Math.Min(x + 4, stride - 4);
+        for (int c = 0; c < 3; c++)
         {
-          int sum = 0;
-          for (int dy = -1; dy <= 1; dy++)
-          {
-            for (int dx = -1; dx <= 1; dx++)
-              sum += Channel(input, x + dx, y + dy, width, height, channel);
-          }
-
-          int center = input[offset + channel];
-          output[offset + channel] = ClampByte(center + amount * (center - sum / 9.0));
+          int l = left + c, n = x + c, r = right + c;
+          int center = input[offset + c];
+          int sum = input[top + l] + input[top + n] + input[top + r]
+            + input[row + l] + center + input[row + r]
+            + input[bottom + l] + input[bottom + n] + input[bottom + r];
+          output[offset + c] = ClampByte(center + amount * (center - sum / 9.0));
         }
         output[offset + 3] = input[offset + 3];
       }
     });
     return output;
   }
-
-  private static byte[] GaussianBlur5(byte[] input, int width, int height)
-  {
-    int[] kernel = { 1, 4, 6, 4, 1 };
-    byte[] horizontal = new byte[input.Length];
-    byte[] output = new byte[input.Length];
-
-    Parallel.For(0, height, y =>
-    {
-      for (int x = 0; x < width; x++)
-      {
-        int offset = PixelOffset(x, y, width);
-        for (int channel = 0; channel < 3; channel++)
-        {
-          int sum = 0;
-          for (int k = -2; k <= 2; k++)
-            sum += kernel[k + 2] * Channel(input, x + k, y, width, height, channel);
-          horizontal[offset + channel] = (byte)(sum / 16);
-        }
-        horizontal[offset + 3] = input[offset + 3];
-      }
-    });
-
-    Parallel.For(0, height, y =>
-    {
-      for (int x = 0; x < width; x++)
-      {
-        int offset = PixelOffset(x, y, width);
-        for (int channel = 0; channel < 3; channel++)
-        {
-          int sum = 0;
-          for (int k = -2; k <= 2; k++)
-            sum += kernel[k + 2] * Channel(horizontal, x, y + k, width, height, channel);
-          output[offset + channel] = (byte)(sum / 16);
-        }
-        output[offset + 3] = input[offset + 3];
-      }
-    });
-    return output;
-  }
-
-  private static int Channel(byte[] pixels, int x, int y, int width, int height, int channel)
-  {
-    int clampedX = Math.Clamp(x, 0, width - 1);
-    int clampedY = Math.Clamp(y, 0, height - 1);
-    return pixels[PixelOffset(clampedX, clampedY, width) + channel];
-  }
-
-  private static int PixelOffset(int x, int y, int width) => (y * width + x) * 4;
 
   private static byte ClampByte(double value) => (byte)Math.Clamp((int)Math.Round(value), 0, 255);
 

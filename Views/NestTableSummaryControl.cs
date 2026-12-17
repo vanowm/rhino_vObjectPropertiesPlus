@@ -21,17 +21,26 @@ internal sealed class NestTableSummaryControl : Panel
   private const bool DefaultRulerInches = true;
   private const bool DefaultRulerFeet = true;
   private const bool DefaultRulerYards = true;
+  private const int RulerColumnGap = 8; // Logical pixels between checkbox columns.
+  private const int RulerRowGap = 2; // Logical pixels between checkbox rows.
+  private const int TableNameColumnIndex = 0;
   private const int MaximumTableSettingsCharacters = 65536; // Maximum JSON characters inspected for a table's saved material identity; larger or invalid metadata is not highlighted.
   internal sealed record TableMetric(Guid Id, string Name, string Material, double? Yards, long? Parts)
   { internal bool IsPatternSmith {get;init;} }
   internal sealed record DisplayRow(string Table, string Parts, string Yards, bool Summary, Guid Id = default)
   { internal bool IsPatternSmith {get;init;} }
   private readonly TreeGridView _tree;
+  private int _beginRenameRow = -1;
   private readonly Image? _editIcon;
   private readonly GridColumn _editColumn;
   private readonly Button _editAllButton;
+  private readonly Button _plotOptions = new() { Text = "Plot / Cut...", Height = 22, Visible = false,
+    ToolTip = "Edit PatternSmith overrides for the selected table rows, or all listed tables if no row is selected" };
   private readonly Label _editError = new() { Visible = false, Wrap = WrapMode.Word, TextColor = Color.FromArgb(175, 40, 35) };
   private Func<RhinoDoc, Guid[], bool>? _editPlacedTables;
+  private Action<RhinoDoc, Guid, string>? _renamePlacedTable;
+  private Action<RhinoDoc, Guid[], Window>? _editTablePlotOptions;
+  private VToolsApi? _boundTableEditor;
   private Func<double, CultureInfo, string?>? _formatTableYards;
   private System.Reflection.EventInfo? _yardageDisplayChanged;
   private TreeGridItem _treeRoot = new();
@@ -41,9 +50,11 @@ internal sealed class NestTableSummaryControl : Panel
   private readonly CheckBox _rulerTicks, _rulerSizes, _rulerGrid, _rulerCursor, _rulerInches, _rulerFeet, _rulerYards;
   private readonly CheckBox _cursorOrthoLines = new() { Text = "Ortho lines", Visible = false,
     ToolTip = "Show table-aligned cursor guides inside the material boundary" };
-  private readonly StackLayout _rulerOptions;
-  private readonly StackLayout _legacyRulerOptions;
-  private readonly StackLayout _discoveredRulerOptions = new() { Spacing = 2, Visible = false };
+  private readonly StackLayout _rulerOptions = new() { Visible = false, Spacing = RulerRowGap };
+  private readonly CheckBox[] _legacyRulerChecks;
+  private CheckBox[] _rulerChecks = [];
+  private int[] _rulerCheckWidths = [];
+  private int _rulerColumnCount = -1;
   private sealed record TableDisplayField(string Key, string Label, int Row, string Tip, bool? Value, bool Enabled, string[]? StateLabels);
   private readonly Dictionary<string, CheckBox> _tableDisplayControls = new(StringComparer.Ordinal);
   private readonly Dictionary<string, bool?> _tableDisplayValues = new(StringComparer.Ordinal);
@@ -59,12 +70,10 @@ internal sealed class NestTableSummaryControl : Panel
   private bool _syncingRulers;
   private readonly bool _legacyRulerPreferences;
   private RhinoDoc? _doc;
-  private List<RhinoObject> _selection = new();
-  private string _signature = "";
+  internal event Action<RhinoDoc>? RefreshRequested;
+  private SelectionKey? _signature;
   private bool _dirty = true;
   private bool _started;
-  private bool _queued;
-  private bool _pending;
   private bool _active = true;
   private bool _updating;
   private readonly HashSet<int> _trackedGroups = new();
@@ -76,6 +85,7 @@ internal sealed class NestTableSummaryControl : Panel
     _editAllButton = new Button { Text = "Edit All", Image = editIcon, Height = 22,
       ToolTip = "Edit all listed tables in vNest", Visible = false };
     _editAllButton.Click += (_, _) => EditTables(null);
+    _plotOptions.Click += (_, _) => EditPlotOptions();
     _rulerTicks = RulerToggle("Ticks", "NestTables.RulerTicks", DefaultRulerTicks);
     _rulerSizes = RulerToggle("Sizes", "NestTables.RulerSizes", DefaultRulerSizes);
     _rulerGrid = RulerGridToggle();
@@ -94,14 +104,8 @@ internal sealed class NestTableSummaryControl : Panel
     _rulerInches = RulerToggle("Inches", "NestTables.RulerInches", DefaultRulerInches);
     _rulerFeet = RulerToggle("Feet", "NestTables.RulerFeet", DefaultRulerFeet);
     _rulerYards = RulerToggle("Yards", "NestTables.RulerYards", DefaultRulerYards);
-    _legacyRulerOptions = new StackLayout { Spacing = 2, Items =
-    {
-      new StackLayout { Orientation = Orientation.Horizontal, Spacing = 8, Items = { _rulerTicks, _rulerGrid } },
-      new StackLayout { Orientation = Orientation.Horizontal, Spacing = 8, Items = { _rulerSizes, _rulerCursor } },
-      new StackLayout { Orientation = Orientation.Horizontal, Spacing = 8, Items = { _rulerInches, _rulerFeet, _rulerYards } },
-      _cursorOrthoLines
-    } };
-    _rulerOptions = new StackLayout { Spacing = 2, Visible = false, Items = { _legacyRulerOptions, _discoveredRulerOptions } };
+    _legacyRulerChecks = [_rulerTicks, _rulerGrid, _rulerSizes, _rulerCursor, _rulerInches, _rulerFeet, _rulerYards, _cursorOrthoLines];
+    _rulerOptions.SizeChanged += (_, _) => ArrangeRulerChecks();
     _tree = new TreeGridView { Height = height, Width = 10, ShowHeader = true,
       AllowMultipleSelection = true, AllowEmptySelection = true, GridLines = GridLines.Horizontal };
     _tree.LoadComplete += (_, _) =>
@@ -111,7 +115,8 @@ internal sealed class NestTableSummaryControl : Panel
       border.Opacity = 0.14;
       native.HorizontalGridLinesBrush = border;
     };
-    _tree.Columns.Add(new GridColumn { HeaderText = "Table", Width = 96, DataCell = new TextBoxCell(0) });
+    _tree.Columns.Add(new GridColumn { HeaderText = "Table", Width = 96, Editable = true,
+      DataCell = new TextBoxCell(TableNameColumnIndex) });
     _tree.Columns.Add(new GridColumn { HeaderText = "Parts", Width = 38, DataCell = new TextBoxCell(1) });
     _tree.Columns.Add(new GridColumn { HeaderText = "Yards", Width = 56, Expand = true, DataCell = new TextBoxCell(2) });
     var editCell = new CustomCell
@@ -129,19 +134,51 @@ internal sealed class NestTableSummaryControl : Panel
     };
     _editColumn = new GridColumn { HeaderText = "", Width = 26, DataCell = editCell, Visible = false };
     _tree.Columns.Add(_editColumn);
+    if (_tree.ControlObject is System.Windows.Controls.DataGrid nativeGrid)
+    {
+      // Leave clicks and double-clicks to selection and vNest; only Rename or F2 can start editing.
+      nativeGrid.BeginningEdit += (_, e) => e.Cancel = _beginRenameRow < 0 ||
+        e.Row.GetIndex() != _beginRenameRow || e.Column != nativeGrid.Columns[TableNameColumnIndex];
+    }
+    _tree.CellEdited += (_, e) =>
+    {
+      if (e.Column != TableNameColumnIndex || e.Item is not TreeGridItem item ||
+        IndividualTable(item) is not { } row || _doc is not { } doc) return;
+      string value = (item.GetValue(TableNameColumnIndex) as string ?? "").Trim();
+      var root = _treeRoot;
+      Application.Instance.AsyncInvoke(() => CommitTableRename(doc, root, item, row, value));
+    };
     MaterialAppearance.Grid(_tree,0,item=>item is TreeGridItem {Tag:DisplayRow {Summary:true,IsPatternSmith:true}});
     _tree.SelectedItemsChanged += (_, _) => UpdateTableHighlight();
     _tree.Expanded += (_, e) => SetMaterialExpanded(e.Item, true);
     _tree.Collapsed += (_, e) => SetMaterialExpanded(e.Item, false);
+    _tree.CellDoubleClick += (_, e) =>
+    {
+      if (_tree.IsEditing || (e.Buttons & MouseButtons.Primary) == 0 || ReferenceEquals(e.GridColumn, _editColumn) ||
+        _editPlacedTables == null || IndividualTable(e.Item) is not { } row) return;
+      e.Handled = true;
+      uint? serial = _doc?.RuntimeSerialNumber;
+      Application.Instance.AsyncInvoke(() => { if (_doc?.RuntimeSerialNumber == serial) EditTables(row); });
+    };
+    var rename = new ButtonMenuItem { Text = "Rename" };
+    rename.Click += (_, _) => Application.Instance.AsyncInvoke(BeginTableRename);
+    _tree.KeyDown += (_, e) =>
+    {
+      if (e.Key != Keys.F2 || !CanRenameTable(SelectedTableForRename())) return;
+      e.Handled = true;
+      BeginTableRename();
+    };
     var copy = new ButtonMenuItem { Text = "Copy" };
     copy.Click += (_, _) => Clipboard.Instance.Text = string.Join(Environment.NewLine,
       _tree.SelectedItems.OfType<TreeGridItem>().Select(item => item.Tag).OfType<DisplayRow>()
         .Select(row => row.Table + "\t" + row.Parts + "\t" + row.Yards));
-    _tree.ContextMenu = new ContextMenu { Items = { copy } };
+    var menu = new ContextMenu { Items = { rename, copy } };
+    menu.Opening += (_, _) => rename.Enabled = CanRenameTable(SelectedTableForRename());
+    _tree.ContextMenu = menu;
     Content = new StackLayout { Padding = new Padding(10, 2, 6, 2), Spacing = 3,
       HorizontalContentAlignment = HorizontalAlignment.Stretch, Items =
       { new StackLayout { Orientation = Orientation.Horizontal, HorizontalContentAlignment = HorizontalAlignment.Right,
-          Items = { _editAllButton } }, _rulerOptions, _tree, _editError } };
+          Spacing = 4, Items = { _plotOptions, _editAllButton } }, _rulerOptions, _tree, _editError } };
   }
 
   private Button NewEditButton()
@@ -154,31 +191,33 @@ internal sealed class NestTableSummaryControl : Panel
 
   private void UpdateEditAvailability()
   {
-    if (_started && _editPlacedTables == null)
+    if (_started && _boundTableEditor == null)
     {
       try
       {
-        var type = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(assembly => assembly.GetName().Name == "vTools")
-          ?.GetType("vTools.Commands.vNest");
-        var method = type?.GetMethod("EditPlacedTables", new[] { typeof(RhinoDoc), typeof(Guid[]) });
-        _editPlacedTables = method?.CreateDelegate<Func<RhinoDoc, Guid[], bool>>();
-        if (type != null && _formatTableYards == null) BindYardageDisplay(type);
+        if (VToolsApi.Current is { } tools)
+        {
+          _editPlacedTables = tools.EditTables;
+          _renamePlacedTable = tools.RenameTable;
+          _editTablePlotOptions = tools.EditPlotOptions;
+          _boundTableEditor = tools;
+          if (_formatTableYards == null) BindYardageDisplay(tools);
+        }
       }
       catch (Exception ex) { Log.Write("NestTables", $"vNest table editor unavailable: {ex.Message}"); }
     }
     bool available = _editPlacedTables != null;
     _editColumn.Visible = _editAllButton.Visible = available;
     _editAllButton.Enabled = available && _started && HasTables && _doc != null && RhinoApp.InCommand == 0;
+    _plotOptions.Visible = _editTablePlotOptions != null;
+    _plotOptions.Enabled = _editTablePlotOptions != null && _started && HasTables && _doc != null && RhinoApp.InCommand == 0;
   }
 
-  private void BindYardageDisplay(Type type)
+  private void BindYardageDisplay(VToolsApi tools)
   {
-    var method = type.GetMethod("FormatTableYards", new[] { typeof(double), typeof(CultureInfo) });
-    var changed = type.GetEvent("TableYardageDisplayChanged");
-    if (method == null || changed == null) return;
+    if (tools.FormatYards is not { } format || tools.YardageChanged is not { } changed) return;
     try
     {
-      var format = method.CreateDelegate<Func<double, CultureInfo, string?>>();
       changed.AddEventHandler(null, (Action)OnYardageDisplayChanged);
       _formatTableYards = format;
       _yardageDisplayChanged = changed;
@@ -226,6 +265,89 @@ internal sealed class NestTableSummaryControl : Panel
     }
   }
 
+  internal static DisplayRow? IndividualTable(object? item) =>
+    item is TreeGridItem { Tag: DisplayRow { Summary: false } row } ? row : null;
+
+  private DisplayRow? SelectedTableForRename()
+  {
+    var items = _tree.SelectedItems.Take(2).ToArray();
+    return items.Length == 1 ? IndividualTable(items[0]) : null;
+  }
+
+  private bool CanRenameTable(DisplayRow? table) => table != null && _started && !_updating &&
+    _doc != null && _renamePlacedTable != null && RhinoApp.InCommand == 0 &&
+    _tableBorders.TryGetValue(table.Id, out var border) && !border.IsDeleted && !border.IsReference;
+
+  private void BeginTableRename()
+  {
+    if (_tree.IsEditing || !CanRenameTable(SelectedTableForRename())) return;
+    int rowIndex = _tree.SelectedRows.DefaultIfEmpty(-1).First();
+    if (rowIndex < 0) return;
+    _editError.Visible = false;
+    _tree.Focus();
+    _beginRenameRow = rowIndex;
+    try { _tree.BeginEdit(rowIndex, TableNameColumnIndex); }
+    finally { _beginRenameRow = -1; }
+  }
+
+  private void CommitTableRename(RhinoDoc doc, TreeGridItem root, TreeGridItem item, DisplayRow table, string value)
+  {
+    void RestoreName()
+    {
+      if (!ReferenceEquals(root, _treeRoot) || Equals(item.GetValue(TableNameColumnIndex), table.Table)) return;
+      item.SetValue(TableNameColumnIndex, table.Table);
+      var selectedRows = _tree.SelectedRows.ToArray();
+      _updating = true;
+      try
+      {
+        _tree.ReloadItem(item, false);
+        _tree.SelectedRows = selectedRows;
+      }
+      finally { _updating = false; }
+    }
+
+    if (string.IsNullOrEmpty(value) || string.Equals(value, table.Table, StringComparison.Ordinal) ||
+      _doc?.RuntimeSerialNumber != doc.RuntimeSerialNumber || !CanRenameTable(table))
+    {
+      RestoreName();
+      return;
+    }
+    try
+    {
+      _renamePlacedTable?.Invoke(doc, _tableBorders[table.Id].Id, value);
+      _dirty = true;
+      QueueRefresh();
+    }
+    catch (Exception ex)
+    {
+      RestoreName();
+      Log.Write("NestTables", $"Could not rename table: {ex.Message}");
+      _editError.Text = ex.Message;
+      _editError.Visible = true;
+    }
+  }
+
+  private void EditPlotOptions()
+  {
+    if (!_started || _updating || _doc is not {} doc || RhinoApp.InCommand != 0 || _editTablePlotOptions == null) return;
+    _editError.Visible = false;
+    try
+    {
+      var selected = _tree.SelectedItems.OfType<TreeGridItem>().ToArray();
+      var targets = selected.Length == 0 ? TableIdsForEdit(_treeRoot, null) : SelectedTableIds(selected);
+      var borders = targets.Where(_tableBorders.ContainsKey).Select(id => _tableBorders[id].Id).Distinct()
+        .Where(id => doc.Objects.FindId(id) is { IsDeleted: false, IsReference: false }).ToArray();
+      if (borders.Length == 0) throw new InvalidOperationException("No editable placed tables are available for Plot / Cut.");
+      _editTablePlotOptions(doc, borders, Rhino.UI.RhinoEtoApp.MainWindowForDocument(doc));
+    }
+    catch (Exception ex)
+    {
+      Log.Write("NestTables", $"Could not edit table plot options: {ex.Message}");
+      _editError.Text = ex.Message;
+      _editError.Visible = true;
+    }
+  }
+
   private CheckBox RulerToggle(string label, string key, bool fallback)
   {
     bool value = fallback;
@@ -257,6 +379,7 @@ internal sealed class NestTableSummaryControl : Panel
     string Label() => state == false ? "Grid: Off" : state == null ? "Grid: yards" : "Grid: sections";
     var toggle = new CheckBox { ThreeState = true, Checked = state, Text = Label(),
       ToolTip = "Off; primary grid; or alternate grid. Spacing and first-line offset are configured in vSettings. Not exported." };
+    ReserveRulerCaptionWidth(toggle, ["Grid: Off", "Grid: yards", "Grid: sections"]);
     bool cycling = false;
     toggle.CheckedChanged += (_, _) =>
     {
@@ -276,29 +399,78 @@ internal sealed class NestTableSummaryControl : Panel
     return toggle;
   }
 
+  private static void ReserveRulerCaptionWidth(CheckBox check, string[] captions)
+  {
+    int width = 0;
+    foreach (string caption in captions)
+    {
+      // Eto can reuse a checkbox's measurement after its caption changes.
+      using var probe = new CheckBox { Text = caption, ThreeState = check.ThreeState, Font = check.Font };
+      width = Math.Max(width, (int)Math.Ceiling(probe.GetPreferredSize().Width));
+    }
+    check.Width = width;
+  }
+
+  private void ShowRulerChecks(CheckBox[] checks)
+  {
+    if (!_rulerChecks.SequenceEqual(checks))
+    {
+      _rulerChecks = checks;
+      _rulerCheckWidths = checks.Select(check => Math.Max(check.Width, (int)Math.Ceiling(check.GetPreferredSize().Width))).ToArray();
+      _rulerColumnCount = -1;
+    }
+    ArrangeRulerChecks();
+  }
+
+  private void ArrangeRulerChecks()
+  {
+    int room = _rulerOptions.ControlObject is System.Windows.FrameworkElement native
+      ? (int)native.ActualWidth : _rulerOptions.ClientSize.Width;
+    int columns = _rulerChecks.Length;
+    int[] widths = [];
+    while (columns > 0)
+    {
+      widths = new int[columns];
+      for (int i = 0; i < _rulerCheckWidths.Length; ++i)
+        widths[i % columns] = Math.Max(widths[i % columns], _rulerCheckWidths[i]);
+      if (columns == 1 || widths.Sum() + (columns - 1) * RulerColumnGap <= room) break;
+      --columns;
+    }
+    if (columns == _rulerColumnCount) return;
+    _rulerColumnCount = columns;
+    foreach (var item in _rulerOptions.Items)
+      if (item.Control is StackLayout oldRow)
+        foreach (var entry in oldRow.Items)
+          if (entry.Control is Panel cell) cell.Content = null;
+    _rulerOptions.Items.Clear();
+
+    for (int offset = 0; offset < _rulerChecks.Length; offset += columns)
+    {
+      var row = new StackLayout { Orientation = Orientation.Horizontal, Spacing = RulerColumnGap,
+        VerticalContentAlignment = VerticalAlignment.Center };
+      for (int column = 0; column < columns && offset + column < _rulerChecks.Length; ++column)
+        row.Items.Add(new Panel { Width = widths[column], Content = _rulerChecks[offset + column] });
+      _rulerOptions.Items.Add(row);
+    }
+  }
+
   private bool EnsureTableRulerOptions()
   {
     if (_getTableDisplay != null || _getRulerOptions != null && _setRulerOptions != null) return true;
     try
     {
-      var assembly = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(item => item.GetName().Name == "vTools");
-      var type = assembly?.GetType("vTools.Commands.vNest");
-      var read = type?.GetMethod("GetSelectedTableRulerOptions", Type.EmptyTypes);
-      var update = type?.GetMethod("SetSelectedTableRulerOptions", new[] {
-        typeof(bool), typeof(bool), typeof(bool), typeof(bool), typeof(bool), typeof(bool?), typeof(bool), typeof(bool) });
-      if (type == null) return false;
-      if (read != null && update != null)
+      if (VToolsApi.Current is not { } tools) return false;
+      if (tools.Rulers is { } read && tools.SetRulers is { } set)
       {
-        var set = update.CreateDelegate<Action<bool, bool, bool, bool, bool, bool?, bool, bool>>();
         if (_legacyRulerPreferences)
           set(_rulerTicks.Checked == true, _rulerSizes.Checked == true, _rulerInches.Checked == true,
             _rulerFeet.Checked == true, _rulerYards.Checked == true, _rulerGrid.Checked, _rulerCursor.Checked == true, true);
-        _getRulerOptions = read.CreateDelegate<Func<bool?[]>>();
+        _getRulerOptions = read;
         _setRulerOptions = set;
       }
-      if (BindTableDisplayCatalog(type)) return true;
+      if (BindTableDisplayCatalog(tools)) return true;
       if (_getRulerOptions == null) return false;
-      BindCursorOrthoLines(type);
+      BindCursorOrthoLines(tools);
       return true;
     }
     catch (Exception ex)
@@ -310,14 +482,10 @@ internal sealed class NestTableSummaryControl : Panel
     }
   }
 
-  private bool BindTableDisplayCatalog(Type type)
+  private bool BindTableDisplayCatalog(VToolsApi tools)
   {
-    var read = type.GetMethod("GetSelectedTableDisplayOptions", Type.EmptyTypes);
-    var write = type.GetMethod("SetSelectedTableDisplayOption", new[] { typeof(string), typeof(bool?) });
-    var changed = type.GetEvent("TableDisplayOptionsChanged");
-    if (read == null || write == null || changed == null) return false;
-    var get = read.CreateDelegate<Func<string>>();
-    var set = write.CreateDelegate<Action<string, bool?>>();
+    if (tools.TableDisplay is not { } get || tools.SetTableDisplay is not { } set ||
+      tools.DisplayChanged is not { } changed) return false;
     changed.AddEventHandler(null, (Action)OnTableDisplayChanged);
     _tableDisplayChanged = changed;
     _getTableDisplay = get;
@@ -340,31 +508,25 @@ internal sealed class NestTableSummaryControl : Panel
     {
       if (schema != _tableDisplaySchema)
       {
-        _discoveredRulerOptions.Items.Clear();
         _tableDisplayControls.Clear();
         _tableDisplayValues.Clear();
-        foreach (var row in fields.GroupBy(field => field.Row).OrderBy(row => row.Key))
+        foreach (var field in fields.OrderBy(field => field.Row))
         {
-          var group = new StackLayout { Orientation = Orientation.Horizontal, Spacing = 8 };
-          foreach (var field in row)
+          var control = new CheckBox { Text = field.Label, ToolTip = field.Tip, ThreeState = field.StateLabels is { Length: 3 } };
+          if (field.StateLabels is { Length: 3 } captions) ReserveRulerCaptionWidth(control, captions);
+          void Save()
           {
-            var control = new CheckBox { Text = field.Label, ToolTip = field.Tip, ThreeState = field.StateLabels is { Length: 3 } };
-            void Save()
-            {
-              if (_syncingRulers || _setTableDisplay == null) return;
-              bool? before = _tableDisplayValues.GetValueOrDefault(field.Key);
-              bool? value = control.ThreeState ? before == false ? null : before == null : control.Checked;
-              try { _setTableDisplay(field.Key, value); }
-              catch (Exception ex) { Log.Write("NestTables", $"Cannot save table display setting {field.Key}: {ex.Message}"); }
-              UpdateTableRulers();
-            }
-            if (control.ThreeState && control.ControlObject is System.Windows.Controls.CheckBox native)
-              native.Click += (_, _) => Save();
-            else control.CheckedChanged += (_, _) => Save();
-            _tableDisplayControls.Add(field.Key, control);
-            group.Items.Add(control);
+            if (_syncingRulers || _setTableDisplay == null) return;
+            bool? before = _tableDisplayValues.GetValueOrDefault(field.Key);
+            bool? value = control.ThreeState ? before == false ? null : before == null : control.Checked;
+            try { _setTableDisplay(field.Key, value); }
+            catch (Exception ex) { Log.Write("NestTables", $"Cannot save table display setting {field.Key}: {ex.Message}"); }
+            UpdateTableRulers();
           }
-          _discoveredRulerOptions.Items.Add(group);
+          if (control.ThreeState && control.ControlObject is System.Windows.Controls.CheckBox native)
+            native.Click += (_, _) => Save();
+          else control.CheckedChanged += (_, _) => Save();
+          _tableDisplayControls.Add(field.Key, control);
         }
         _tableDisplaySchema = schema;
       }
@@ -376,20 +538,17 @@ internal sealed class NestTableSummaryControl : Panel
         control.Enabled = field.Enabled;
         control.Text = field.StateLabels is { Length: 3 } states ? states[field.Value == false ? 0 : field.Value == null ? 1 : 2] : field.Label;
       }
+      ShowRulerChecks(fields.OrderBy(field => field.Row).Select(field => _tableDisplayControls[field.Key]).ToArray());
     }
     finally { _syncingRulers = syncing; }
   }
 
-  private void BindCursorOrthoLines(Type type)
+  private void BindCursorOrthoLines(VToolsApi tools)
   {
-    var read = type.GetMethod("GetTableCursorOrthoLines", Type.EmptyTypes);
-    var write = type.GetMethod("SetTableCursorOrthoLines", new[] { typeof(bool) });
-    var changed = type.GetEvent("TableCursorOrthoLinesChanged");
-    if (read == null || write == null || changed == null) return;
+    if (tools.CursorLines is not { } get || tools.SetCursorLines is not { } set ||
+      tools.CursorChanged is not { } changed) return;
     try
     {
-      var get = read.CreateDelegate<Func<bool>>();
-      var set = write.CreateDelegate<Action<bool>>();
       changed.AddEventHandler(null, (Action<bool>)SyncCursorOrthoLines);
       _getCursorOrthoLines = get;
       _setCursorOrthoLines = set;
@@ -411,8 +570,6 @@ internal sealed class NestTableSummaryControl : Panel
   {
     bool available = _started && HasTables && EnsureTableRulerOptions();
     _rulerOptions.Visible = available;
-    _legacyRulerOptions.Visible = _getTableDisplay == null;
-    _discoveredRulerOptions.Visible = _getTableDisplay != null;
     if (available)
     {
       try
@@ -433,6 +590,7 @@ internal sealed class NestTableSummaryControl : Panel
           if (_getCursorOrthoLines != null) SyncCursorOrthoLines(_getCursorOrthoLines());
         }
         finally { _syncingRulers = false; }
+        ShowRulerChecks(_legacyRulerChecks.Where(check => check.Visible).ToArray());
       }
       catch (Exception ex)
       {
@@ -516,8 +674,9 @@ internal sealed class NestTableSummaryControl : Panel
     return (Math.Ceiling(tenths) / tenthsPerYard).ToString("0.0", CultureInfo.CurrentCulture);
   }
 
-  internal void Update(RhinoDoc? doc, IReadOnlyList<RhinoObject> selection)
+  internal void Update(RhinoDoc? doc, SelectionSnapshot snapshot)
   {
+    var selection = snapshot.Objects;
     bool documentChanged = _doc?.RuntimeSerialNumber != doc?.RuntimeSerialNumber;
     if (documentChanged)
     {
@@ -526,10 +685,10 @@ internal sealed class NestTableSummaryControl : Panel
       _collapsedMaterials.Clear();
       _dirty = true;
     }
-    _doc = doc; _selection = selection.ToList();
-    string signature = (doc?.RuntimeSerialNumber ?? 0) + ":"
-      + string.Join(",", selection.Select(obj => obj.Id.ToString("N") + ":" + obj.RuntimeSerialNumber));
-    if (!_dirty && signature == _signature) return;
+    _doc = doc;
+    var signature = snapshot.Key;
+    if (!_dirty && signature.Matches(_signature)) return;
+    if (_tree.IsEditing) _tree.CancelEdit();
     _signature = signature; _dirty = false; _trackedGroups.Clear();
     _editError.Visible = false;
     var selectedRows = documentChanged ? Array.Empty<DisplayRow>()
@@ -651,7 +810,7 @@ internal sealed class NestTableSummaryControl : Panel
   private static TableMetric ReadTable(RhinoDoc doc, Guid id, RhinoObject border, int group, RhinoObject[] members)
   {
     var attributes = border.Attributes;
-    string name = group >= 0 ? doc.Groups[group].Name : attributes.GetUserString("vNest.tableName") ?? "Table";
+    string name = attributes.GetUserString("vNest.tableName") ?? (group >= 0 ? doc.Groups[group].Name : "Table");
     string material = attributes.GetUserString("vNest.material") ?? "Default";
     if (string.IsNullOrWhiteSpace(material)) material = "Default";
     var parts = PartInstances(doc, members);
@@ -817,11 +976,6 @@ internal sealed class NestTableSummaryControl : Panel
   {
     if (_started) return;
     _started = true;
-    RhinoDoc.AddRhinoObject += OnObjectChanged; RhinoDoc.DeleteRhinoObject += OnObjectChanged;
-    RhinoDoc.UndeleteRhinoObject += OnObjectChanged; RhinoDoc.ReplaceRhinoObject += OnObjectReplaced;
-    RhinoDoc.ModifyObjectAttributes += OnAttributesChanged; RhinoDoc.GroupTableEvent += OnGroupChanged;
-    Rhino.Commands.Command.EndCommand += OnCommandEnded;
-    RhinoDoc.DocumentPropertiesChanged += OnDocumentPropertiesChanged;
     RhinoDoc.CloseDocument += OnDocumentClosed;
     _dirty = true;
     UpdateEditAvailability();
@@ -834,10 +988,14 @@ internal sealed class NestTableSummaryControl : Panel
     DisposeTableRulers();
     if (!_started) return;
     _started = false;
+    if (_tree.IsEditing) _tree.CancelEdit();
     _yardageDisplayChanged?.RemoveEventHandler(null, (Action)OnYardageDisplayChanged);
     _yardageDisplayChanged = null;
     _formatTableYards = null;
     _editPlacedTables = null;
+    _renamePlacedTable = null;
+    _editTablePlotOptions = null;
+    _boundTableEditor = null;
     _tableDisplayChanged?.RemoveEventHandler(null, (Action)OnTableDisplayChanged);
     _tableDisplayChanged = null;
     _getTableDisplay = null;
@@ -850,47 +1008,31 @@ internal sealed class NestTableSummaryControl : Panel
     _getRulerOptions = null;
     _setRulerOptions = null;
     _editAllButton.Enabled = false;
-    RhinoDoc.AddRhinoObject -= OnObjectChanged; RhinoDoc.DeleteRhinoObject -= OnObjectChanged;
-    RhinoDoc.UndeleteRhinoObject -= OnObjectChanged; RhinoDoc.ReplaceRhinoObject -= OnObjectReplaced;
-    RhinoDoc.ModifyObjectAttributes -= OnAttributesChanged; RhinoDoc.GroupTableEvent -= OnGroupChanged;
-    Rhino.Commands.Command.EndCommand -= OnCommandEnded;
-    RhinoDoc.DocumentPropertiesChanged -= OnDocumentPropertiesChanged;
     RhinoDoc.CloseDocument -= OnDocumentClosed;
   }
-  private void OnObjectChanged(object? sender, RhinoObjectEventArgs e)
+  internal void InvalidateTargets() => _dirty = true;
+
+  internal bool InvalidateObject(RhinoObject? obj)
   {
-    var doc = e.TheObject?.Document ?? _doc;
-    if (doc != null) Invalidate(doc, e.TheObject);
-  }
-  private void OnObjectReplaced(object? sender, RhinoReplaceObjectEventArgs e) => Invalidate(e.Document, e.NewRhinoObject);
-  private void OnAttributesChanged(object? sender, RhinoModifyObjectAttributesEventArgs e) => Invalidate(e.Document, e.RhinoObject);
-  private void OnGroupChanged(object? sender, Rhino.DocObjects.Tables.GroupTableEventArgs e)
-  { if (_trackedGroups.Contains(e.GroupIndex)) Invalidate(e.Document, null); }
-  private void Invalidate(RhinoDoc doc, RhinoObject? obj)
-  {
-    if (_doc?.RuntimeSerialNumber != doc.RuntimeSerialNumber || !HasTables) return;
+    if (!HasTables) return false;
     if (obj != null && !_tableBorders.Values.Any(border => border.Id == obj.Id)
-      && !(obj.Attributes.GetGroupList() ?? Array.Empty<int>()).Any(_trackedGroups.Contains)) return;
-    _dirty = true; QueueRefresh();
+      && !(obj.Attributes.GetGroupList() ?? []).Any(_trackedGroups.Contains)) return false;
+    _dirty = true;
+    return true;
   }
-  private void OnCommandEnded(object? sender, Rhino.Commands.CommandEventArgs e)
-  { UpdateEditAvailability(); if (_pending) QueueRefresh(); else if (HasTables) UpdateTableRulers(); }
-  private void OnDocumentPropertiesChanged(object? sender, DocumentEventArgs e)
-  { if (_doc?.RuntimeSerialNumber == e.DocumentSerialNumber) { _dirty = true; QueueRefresh(); } }
+
+  internal void CommandEnded()
+  {
+    UpdateEditAvailability();
+    if (HasTables && !_dirty) UpdateTableRulers();
+  }
+
   private void OnDocumentClosed(object? sender, DocumentEventArgs e)
-  { if (_doc?.RuntimeSerialNumber == e.DocumentSerialNumber) Update(null, Array.Empty<RhinoObject>()); }
+  { if (_doc?.RuntimeSerialNumber == e.DocumentSerialNumber) Update(null, SelectionSnapshot.Empty); }
+
   private void QueueRefresh()
   {
-    if (!_started || _queued) return;
-    _queued = true;
-    Application.Instance.AsyncInvoke(() =>
-    {
-      _queued = false;
-      if (!_started || _doc == null) return;
-      if (RhinoApp.InCommand > 0) { _pending = true; return; }
-      _pending = false;
-      Update(_doc, _selection.Select(obj => _doc.Objects.FindId(obj.Id)).Where(obj => obj != null).Cast<RhinoObject>().ToList());
-    });
+    if (_started && _doc != null) RefreshRequested?.Invoke(_doc);
   }
 
   private sealed class TableHighlightConduit : DisplayConduit

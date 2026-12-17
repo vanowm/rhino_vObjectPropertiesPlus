@@ -6,6 +6,7 @@ using Eto.Drawing;
 using Eto.Forms;
 using Rhino;
 using Rhino.DocObjects;
+using Rhino.Render;
 
 namespace vObjectPropertiesPlus.Views;
 
@@ -14,6 +15,10 @@ namespace vObjectPropertiesPlus.Views;
 public sealed class vPicturesPanel : Panel
 {
   private readonly PictureEditorControl _editor;
+  private readonly HashSet<Guid> _pictureIds = new();
+  private readonly HashSet<Guid> _changedPictureIds = new();
+  private uint _indexedDocumentSerial;
+  private bool _pictureIndexDirty = true;
   private bool _refreshPending;
   private bool _stopped = true;
   private int _lastPictureCount = -1;
@@ -70,28 +75,69 @@ public sealed class vPicturesPanel : Panel
     BeginStartupRefresh(RhinoDoc.ActiveDoc);
   }
 
-  private static IReadOnlyList<RhinoObject> AllPictures(RhinoDoc? doc)
+  private IReadOnlyList<RhinoObject> AllPictures(RhinoDoc? doc)
   {
-    return doc == null
-      ? Array.Empty<RhinoObject>()
-      : doc.Objects.GetObjectList(ObjectType.AnyObject)
-        .Where(obj => obj != null
-          && PictureEditorControl.IsPictureObject(obj)
-          && obj.RenderMaterial != null)
-        .Cast<RhinoObject>()
-        .ToList();
+    if (doc == null)
+    {
+      _indexedDocumentSerial = 0;
+      _pictureIds.Clear();
+      _changedPictureIds.Clear();
+      return Array.Empty<RhinoObject>();
+    }
+    if (_pictureIndexDirty || _indexedDocumentSerial != doc.RuntimeSerialNumber)
+    {
+      _pictureIds.Clear();
+      foreach (var obj in doc.Objects.GetObjectList(ObjectType.AnyObject))
+        if (obj != null && PictureEditorControl.IsPictureObject(obj))
+          _pictureIds.Add(obj.Id);
+      _pictureIndexDirty = false;
+      _indexedDocumentSerial = doc.RuntimeSerialNumber;
+    }
+    else
+    {
+      foreach (Guid id in _changedPictureIds)
+      {
+        if (doc.Objects.FindId(id) is { IsDeleted: false } obj && PictureEditorControl.IsPictureObject(obj))
+          _pictureIds.Add(id);
+        else
+          _pictureIds.Remove(id);
+      }
+    }
+    _changedPictureIds.Clear();
+    var pictures = new List<RhinoObject>(_pictureIds.Count);
+    foreach (Guid id in _pictureIds)
+      if (doc.Objects.FindId(id) is { IsDeleted: false, RenderMaterial: not null } picture)
+        pictures.Add(picture);
+    return pictures;
+  }
+
+  private void QueueObjectChange(RhinoDoc? doc, Guid id, RhinoObject? candidate, bool pictureMaterialChanged = false)
+  {
+    if (_stopped || doc == null || doc.RuntimeSerialNumber != _indexedDocumentSerial || id == Guid.Empty)
+      return;
+    if (!pictureMaterialChanged && !_pictureIds.Contains(id) && !_changedPictureIds.Contains(id) &&
+      (candidate == null || candidate.IsDeleted || !PictureEditorControl.IsPictureObject(candidate)))
+      return;
+    _changedPictureIds.Add(id);
+    QueueRefresh(doc);
   }
 
   private void OnObjectChanged(object? sender, RhinoObjectEventArgs e)
-    => QueueRefresh(e.TheObject?.Document ?? RhinoDoc.ActiveDoc);
+    => QueueObjectChange(e.TheObject?.Document ?? RhinoDoc.ActiveDoc, e.ObjectId, e.TheObject);
 
   private void OnObjectReplaced(object? sender, RhinoReplaceObjectEventArgs e)
-    => QueueRefresh(e.NewRhinoObject?.Document ?? RhinoDoc.ActiveDoc);
+  {
+    var doc = e.NewRhinoObject?.Document ?? e.OldRhinoObject?.Document ?? RhinoDoc.ActiveDoc;
+    if (e.OldRhinoObject is { } oldObject)
+      QueueObjectChange(doc, oldObject.Id, null);
+    if (e.NewRhinoObject is { } newObject)
+      QueueObjectChange(doc, newObject.Id, newObject);
+  }
 
   private void OnObjectAttributesModified(object? sender, RhinoModifyObjectAttributesEventArgs e)
   {
     if (!_editor.IsApplying)
-      QueueRefresh(e.Document);
+      QueueObjectChange(e.Document, e.RhinoObject?.Id ?? Guid.Empty, e.RhinoObject);
   }
 
   private void OnDocumentOpened(object? sender, DocumentOpenEventArgs e)
@@ -105,12 +151,24 @@ public sealed class vPicturesPanel : Panel
 
   private void OnRenderContentTableChanged(object? sender,
     RhinoDoc.RenderContentTableEventArgs e)
-    => BeginStartupRefresh(e.Document);
+  {
+    if (e is RhinoDoc.RenderMaterialAssignmentChangedEventArgs assignment)
+    {
+      if (assignment.IsObject)
+        QueueObjectChange(e.Document, assignment.ObjectId, e.Document.Objects.FindId(assignment.ObjectId),
+          assignment.NewRenderMaterial != Guid.Empty &&
+          e.Document.RenderMaterials.Find(assignment.NewRenderMaterial)?.TypeId == RenderMaterial.PictureMaterialGuid);
+      return;
+    }
+    if (e.Document.RuntimeSerialNumber == RhinoDoc.ActiveDoc?.RuntimeSerialNumber)
+      BeginStartupRefresh(e.Document);
+  }
 
   private void BeginStartupRefresh(RhinoDoc? doc)
   {
     if (_stopped)
       return;
+    _pictureIndexDirty = true;
     _startupRefreshAttempts = 30;
     _startupDocumentSerial = doc?.RuntimeSerialNumber ?? 0;
     _nextStartupRefreshUtc = DateTime.MinValue;
@@ -124,6 +182,9 @@ public sealed class vPicturesPanel : Panel
       return;
 
     _startupRefreshAttempts--;
+    // A document loaded before RDK may not expose any picture candidates on the first pass.
+    if (_pictureIds.Count == 0)
+      _pictureIndexDirty = true;
     _nextStartupRefreshUtc = DateTime.UtcNow.AddSeconds(0.5);
     RhinoDoc? doc = _startupDocumentSerial == 0
       ? RhinoDoc.ActiveDoc
@@ -162,6 +223,10 @@ public sealed class vPicturesPanel : Panel
       return;
     _stopped = true;
     _refreshPending = false;
+    _pictureIndexDirty = true;
+    _indexedDocumentSerial = 0;
+    _pictureIds.Clear();
+    _changedPictureIds.Clear();
     _editor.Stop();
     RhinoDoc.AddRhinoObject -= OnObjectChanged;
     RhinoDoc.DeleteRhinoObject -= OnObjectChanged;

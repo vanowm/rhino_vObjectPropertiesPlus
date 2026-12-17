@@ -87,6 +87,30 @@ internal static class PartDataStore
     return string.IsNullOrWhiteSpace(name) ? fallback : name;
   }
 
+  internal static string? ReadRaw(RhinoDoc doc, string section, PartDataTarget target)
+  {
+    string? record = doc.Strings.GetValue(section, target.Key);
+    if (!string.IsNullOrEmpty(record)) return record;
+    var legacy = target.LegacyKeys.Select(key => doc.Strings.GetValue(section, key))
+      .Where(value => !string.IsNullOrEmpty(value)).Distinct(StringComparer.Ordinal).Take(2).ToArray();
+    return legacy.Length == 1 ? legacy[0] : null;
+  }
+
+  internal sealed record PartRecord(string Name, JsonObject? Nest, JsonObject? Custom, bool HasNest,
+    string? NestError, string? CustomError);
+
+  internal static PartRecord ReadRecord(RhinoDoc doc, PartDataTarget target)
+  {
+    string? raw = ReadRaw(doc, NestSection, target);
+    string? nestError = null, customError = null;
+    JsonObject? nest = null, custom = null;
+    try { nest = ReadNest(raw); }
+    catch (Exception ex) { nestError = ex.Message; }
+    try { custom = ReadCustom(ReadRaw(doc, CustomSection, target)); }
+    catch (Exception ex) { customError = ex.Message; }
+    return new(PartName(doc, target.Key, target.Name), nest, custom, !string.IsNullOrEmpty(raw), nestError, customError);
+  }
+
   internal static void Rename(RhinoDoc doc, string key, string value)
   {
     if (RhinoApp.InCommand > 0)
@@ -223,16 +247,18 @@ internal static class PartDataStore
       || double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value))
       && double.IsFinite(value);
 
-  internal static bool Write(RhinoDoc doc, IReadOnlyList<string> keys, bool custom,
+  internal static bool Write(RhinoDoc doc, IReadOnlyList<PartDataTarget> targets, bool custom,
     Action<string, JsonObject> edit, string description)
   {
     if (RhinoApp.InCommand > 0)
       throw new InvalidOperationException("Finish the current Rhino command before editing part data.");
     string section = custom ? CustomSection : NestSection;
     var changes = new List<(string Key, string Json)>();
-    foreach (string key in keys.Distinct())
+    foreach (var target in targets.DistinctBy(target => target.Key))
     {
-      string? raw = doc.Strings.GetValue(section, key);
+      string key = target.Key;
+      string? saved = doc.Strings.GetValue(section, key);
+      string? raw = ReadRaw(doc, section, target);
       var data = custom ? ReadCustom(raw) : ReadNest(raw);
       string before = data.ToJsonString();
       edit(key, data);
@@ -244,7 +270,7 @@ internal static class PartDataStore
       int limit = custom ? MaximumCustomCharacters : MaximumNestCharacters;
       if (after.Length > limit)
         throw new InvalidOperationException("The edited part record exceeds its storage limit.");
-      if (after != before || !custom && string.IsNullOrEmpty(raw))
+      if (after != before || !custom && string.IsNullOrEmpty(saved))
         changes.Add((key, after));
     }
     if (changes.Count == 0)
@@ -264,15 +290,17 @@ internal static class PartDataStore
     }
   }
 
-  internal static void ResetNest(RhinoDoc doc, IReadOnlyList<string> keys)
+  internal static void ResetNest(RhinoDoc doc, IReadOnlyList<PartDataTarget> targets)
   {
     if (RhinoApp.InCommand > 0)
       throw new InvalidOperationException("Finish the current Rhino command before editing part data.");
     uint undo = doc.BeginUndoRecord("Properties+ Reset Part Nesting");
     try
     {
-      foreach (string key in keys.Distinct())
-        doc.Strings.Delete(NestSection, key);
+      foreach (var target in targets.DistinctBy(target => target.Key))
+        if (target.LegacyKeys.Any(key => !string.IsNullOrEmpty(doc.Strings.GetValue(NestSection, key))))
+          doc.Strings.SetString(NestSection, target.Key, Defaults().ToJsonString());
+        else doc.Strings.Delete(NestSection, target.Key);
       doc.Modified = true;
     }
     finally

@@ -58,14 +58,13 @@ internal sealed class PictureEditorControl : Panel
   private readonly Button _colorMaskButton;
   private readonly RhinoSlider _toleranceSlider;
   private readonly RhinoSlider _transparencySlider;
-  private readonly UITimer _brightnessTimer = new() { Interval = 0.15 };
-  private readonly UITimer _contrastTimer = new() { Interval = 0.15 };
-  private readonly UITimer _saturationTimer = new() { Interval = 0.15 };
-  private readonly UITimer _sharpnessTimer = new() { Interval = 0.3 };
-  private readonly UITimer _toleranceTimer = new() { Interval = 0.15 };
-  private readonly UITimer _transparencyTimer = new() { Interval = 0.15 };
+  private sealed record SliderSetting(string Name, string? Parameter, double Scale = 1,
+    double Offset = 0, int Minimum = 0, bool Texture = true);
+  private sealed record SliderEdit(long Due, uint Document, Guid[] Targets, int Value, string? Algorithm);
+  private readonly Dictionary<RhinoSlider, SliderSetting> _settings;
+  private readonly Dictionary<RhinoSlider, SliderEdit> _edits = [];
+  private readonly UITimer _sliderTimer = new();
   private readonly UITimer _busyDelayTimer = new() { Interval = 0.05 };
-  private readonly Dictionary<UITimer, Guid[]> _sliderTargetIds = new();
   private readonly Dictionary<RhinoSlider, Button> _sliderResetButtons = new();
   private readonly Dictionary<RhinoSlider, (Color First, Color Second)>
     _sliderMarkerColors = new();
@@ -177,73 +176,22 @@ internal sealed class PictureEditorControl : Panel
     _colorMaskCheck.CheckedChanged += (_, _) => ApplyPictureColorMask();
     _colorMaskButton.Click += (_, _) => PickPictureColorMask();
 
-    WireSlider(_brightnessSlider, _brightnessTimer);
-    WireSlider(_contrastSlider, _contrastTimer);
-    WireSlider(_saturationSlider, _saturationTimer);
-    WireSlider(_sharpnessSlider, _sharpnessTimer, InvalidateSharpnessRequest);
-    WireSlider(_toleranceSlider, _toleranceTimer);
-    WireSlider(_transparencySlider, _transparencyTimer);
-    _sharpnessAlgorithmDrop.SelectedIndexChanged += (_, _) =>
+    _settings = new()
     {
-      if (_isUpdatingUi)
-        return;
-      InvalidateSharpnessRequest();
-      QueueSlider(_sharpnessTimer, _sharpnessSlider);
+      [_brightnessSlider] = new("Brightness", "rdk-texture-adjust-multiplier", 0.01, 1.0, -100),
+      [_contrastSlider] = new("Contrast", "rdk-texture-adjust-gain", 0.005, 0.5, -100),
+      [_saturationSlider] = new("Saturation", "rdk-texture-adjust-saturation", 0.01, 1.0, -100),
+      [_sharpnessSlider] = new("Sharpness", null),
+      [_toleranceSlider] = new("Color Mask Tolerance", "transparent-color-sensitivity"),
+      [_transparencySlider] = new("Transparency", "transparency", 0.01, Texture: false)
     };
-
-    _brightnessTimer.Elapsed += (_, _) =>
-    {
-      if (!FinishSliderGesture(_brightnessTimer))
-        return;
-      RunWithBusyIndicator("brightness", () => ApplyPercentage(_brightnessSlider,
-        "rdk-texture-adjust-multiplier", true, "Picture Brightness", 0.01, 1.0,
-        TakeSliderTargets(_brightnessTimer)));
-    };
-    _contrastTimer.Elapsed += (_, _) =>
-    {
-      if (!FinishSliderGesture(_contrastTimer))
-        return;
-      RunWithBusyIndicator("contrast", () => ApplyPercentage(_contrastSlider,
-        "rdk-texture-adjust-gain", true, "Picture Contrast", 0.005, 0.5,
-        TakeSliderTargets(_contrastTimer)));
-    };
-    _saturationTimer.Elapsed += (_, _) =>
-    {
-      if (!FinishSliderGesture(_saturationTimer))
-        return;
-      RunWithBusyIndicator("saturation",
-        () => ApplySaturation(TakeSliderTargets(_saturationTimer)));
-    };
-    _sharpnessTimer.Elapsed += (_, _) =>
-    {
-      if (!FinishSliderGesture(_sharpnessTimer))
-        return;
-      int requestVersion = _sharpnessRequestVersion;
-      string algorithm = _sharpnessAlgorithmDrop.SelectedValue?.ToString()
-        ?? PictureImageProcessor.UnsharpMask;
-      _sharpnessCancellation?.Cancel();
-      var cancellationSource = new CancellationTokenSource();
-      _sharpnessCancellation = cancellationSource;
-      RunWithBusyIndicator("sharpness",
-        () => ApplySharpnessAsync(TakeSliderTargets(_sharpnessTimer),
-        SliderValue(_sharpnessSlider), algorithm, requestVersion, cancellationSource), true);
-    };
-    _toleranceTimer.Elapsed += (_, _) =>
-    {
-      if (!FinishSliderGesture(_toleranceTimer))
-        return;
-      RunWithBusyIndicator("color mask", () => ApplyPercentage(_toleranceSlider,
-        "transparent-color-sensitivity", true, "Picture Color Mask Tolerance", 1.0, 0.0,
-        TakeSliderTargets(_toleranceTimer)));
-    };
-    _transparencyTimer.Elapsed += (_, _) =>
-    {
-      if (!FinishSliderGesture(_transparencyTimer))
-        return;
-      RunWithBusyIndicator("transparency", () => ApplyPercentage(_transparencySlider,
-        "transparency", false, "Picture Transparency", 0.01, 0.0,
-        TakeSliderTargets(_transparencyTimer)));
-    };
+    foreach (var slider in _settings.Keys)
+      slider.PropertyChanged += (_, e) =>
+      {
+        if (e.PropertyName == nameof(RhinoSlider.Value1)) QueueSlider(slider);
+      };
+    _sharpnessAlgorithmDrop.SelectedIndexChanged += (_, _) => QueueSlider(_sharpnessSlider);
+    _sliderTimer.Elapsed += (_, _) => FinishSliderGestures();
     _busyDelayTimer.Elapsed += (_, _) => RunPendingBusyAction();
     Content = new TableLayout
     {
@@ -254,22 +202,21 @@ internal sealed class PictureEditorControl : Panel
         NewControlRow("Image", "image", _imageDrop),
         NewScaleRow("scale", _scaleFactorBox, _scaleContentsCheck, _calibrateScaleButton),
         NewSliderRow("Brightness", "brightness", _brightnessSlider,
-          NewSliderResetButton(_brightnessSlider, _brightnessTimer, "brightness")),
+          NewSliderResetButton(_brightnessSlider)),
         NewSliderRow("Contrast", "contrast", _contrastSlider,
-          NewSliderResetButton(_contrastSlider, _contrastTimer, "contrast")),
+          NewSliderResetButton(_contrastSlider)),
         NewSliderRow("Saturation", "saturation", _saturationSlider,
-          NewSliderResetButton(_saturationSlider, _saturationTimer, "saturation")),
+          NewSliderResetButton(_saturationSlider)),
         NewSharpnessRow("Sharpness", "sharpness", _sharpnessAlgorithmDrop,
           _sharpnessSlider,
-          NewSliderResetButton(_sharpnessSlider, _sharpnessTimer, "sharpness",
-            InvalidateSharpnessRequest)),
+          NewSliderResetButton(_sharpnessSlider)),
         NewCheckRow("Self illumination", "self illumination", _selfIlluminationCheck),
         NewCheckRow("Use alpha channel", "alpha channel", _alphaChannelCheck),
         NewColorMaskRow("Color mask", "color mask", _colorMaskCheck,
           _colorMaskButton, _toleranceSlider,
-          NewSliderResetButton(_toleranceSlider, _toleranceTimer, "mask tolerance")),
+          NewSliderResetButton(_toleranceSlider)),
         NewSliderRow("Transparency", "transparency", _transparencySlider,
-          NewSliderResetButton(_transparencySlider, _transparencyTimer, "transparency")),
+          NewSliderResetButton(_transparencySlider)),
         NewControlRow("Contained objects", "contained objects", _containedObjectsToggle),
       }
     };
@@ -280,6 +227,7 @@ internal sealed class PictureEditorControl : Panel
   }
 
   internal bool IsApplying => _isApplying;
+  internal bool HasPictures => _targetIds.Count > 0;
 
   internal void Start()
   {
@@ -317,11 +265,16 @@ internal sealed class PictureEditorControl : Panel
 
   internal void Update(RhinoDoc? doc, IReadOnlyList<RhinoObject> objects)
   {
+    if (_doc?.RuntimeSerialNumber != doc?.RuntimeSerialNumber)
+    {
+      _edits.Clear();
+      _sliderTimer.Stop();
+      InvalidateSharpnessRequest();
+    }
     _doc = doc;
     var availablePictures = objects
       .Where(obj => IsPictureObject(obj) && obj.RenderMaterial != null)
-      .GroupBy(obj => obj.Id)
-      .Select(group => group.First())
+      .DistinctBy(obj => obj.Id)
       .ToList();
 
     _isUpdatingUi = true;
@@ -384,53 +337,17 @@ internal sealed class PictureEditorControl : Panel
           ? "Pick mask color"
           : $"Pick mask color ({maskColors[0].R}, {maskColors[0].G}, {maskColors[0].B})";
 
-      SliderValueSummary tolerance = MostCommonSliderValue(pictures,
-        obj => ReadPictureDouble(obj, "transparent-color-sensitivity", true) ?? 0.0,
-        0, 100);
-      SliderValueSummary transparency = MostCommonSliderValue(pictures,
-        obj => 100.0 * (ReadPictureDouble(obj, "transparency", false) ?? 0.0),
-        0, 100);
-      SliderValueSummary brightness = MostCommonSliderValue(pictures,
-        obj => 100.0 * ((ReadPictureDouble(obj,
-          "rdk-texture-adjust-multiplier", true) ?? 1.0) - 1.0), -100, 100);
-      SliderValueSummary contrast = MostCommonSliderValue(pictures,
-        obj => 200.0 * ((ReadPictureDouble(obj,
-          "rdk-texture-adjust-gain", true) ?? 0.5) - 0.5), -100, 100);
-      SliderValueSummary saturation = MostCommonSliderValue(pictures, obj =>
-      {
-        bool grayscale = ReadPictureBool(obj, "rdk-texture-adjust-grayscale", true) ?? false;
-        return grayscale
-          ? -100.0
-          : 100.0 * ((ReadPictureDouble(obj, "rdk-texture-adjust-saturation", true) ?? 1.0) - 1.0);
-      }, -100, 100);
-      SliderValueSummary sharpness = MostCommonSliderValue(pictures,
-        PictureSharpnessLevel, 0, 100);
-      string sharpnessAlgorithm = CommonOrVaries(pictures, PictureSharpnessAlgorithm);
-
-      SetPercentageSliderValue(_toleranceSlider, tolerance);
-      SetPercentageSliderValue(_transparencySlider, transparency);
-      SetAdjustmentSliderValue(_brightnessSlider, brightness);
-      SetAdjustmentSliderValue(_contrastSlider, contrast);
-      SetAdjustmentSliderValue(_saturationSlider, saturation);
-      SetPercentageSliderValue(_sharpnessSlider, sharpness);
-      SetDropValue(_sharpnessAlgorithmDrop, sharpnessAlgorithm, PictureImageProcessor.Algorithms);
-
       SetEnabled(true);
-      bool colorMaskControlsEnabled = colorMask != false;
-      _colorMaskButton.Enabled = colorMaskControlsEnabled;
-      _toleranceSlider.Enabled = colorMaskControlsEnabled;
-      SetResetButtonEnabled(_brightnessSlider, brightness.Value,
-        varies: brightness.Varies);
-      SetResetButtonEnabled(_contrastSlider, contrast.Value,
-        varies: contrast.Varies);
-      SetResetButtonEnabled(_saturationSlider, saturation.Value,
-        varies: saturation.Varies);
-      SetResetButtonEnabled(_sharpnessSlider, sharpness.Value,
-        varies: sharpness.Varies);
-      SetResetButtonEnabled(_toleranceSlider, tolerance.Value,
-        colorMaskControlsEnabled, tolerance.Varies);
-      SetResetButtonEnabled(_transparencySlider, transparency.Value,
-        varies: transparency.Varies);
+      bool maskEnabled = colorMask != false;
+      _colorMaskButton.Enabled = maskEnabled;
+      foreach (var (slider, setting) in _settings)
+      {
+        var summary = MostCommonSliderValue(pictures, obj => ReadSlider(obj, slider, setting), setting.Minimum, 100);
+        SetSliderValue(slider, summary, setting.Minimum, 100);
+        slider.Enabled = slider != _toleranceSlider || maskEnabled;
+        SetResetButtonEnabled(slider, summary.Value, slider.Enabled, summary.Varies);
+      }
+      SetDropValue(_sharpnessAlgorithmDrop, CommonOrVaries(pictures, PictureSharpnessAlgorithm), PictureImageProcessor.Algorithms);
       _alphaChannelCheck.Enabled = alphaSupported;
     }
     finally
@@ -448,27 +365,16 @@ internal sealed class PictureEditorControl : Panel
     CancellationTokenSource? sharpnessCancellation = _sharpnessCancellation;
     _sharpnessCancellation = null;
     sharpnessCancellation?.Cancel();
-    foreach (UITimer timer in AllTimers())
-      timer.Stop();
+    _sliderTimer.Stop();
     _busyDelayTimer.Stop();
     _pendingBusyActions.Clear();
     _persistentBusyActions = 0;
     _persistentBusyOperation = null;
     SetBusy(false);
-    _sliderTargetIds.Clear();
+    _edits.Clear();
     DetachImageDropHoverHandlers();
     ClearPictureHighlights();
     RenderContent.ContentChanged -= OnRenderContentChanged;
-  }
-
-  private IEnumerable<UITimer> AllTimers()
-  {
-    yield return _brightnessTimer;
-    yield return _contrastTimer;
-    yield return _saturationTimer;
-    yield return _sharpnessTimer;
-    yield return _toleranceTimer;
-    yield return _transparencyTimer;
   }
 
   private void OnRenderContentChanged(object? sender, RenderContentChangedEventArgs e)
@@ -499,12 +405,7 @@ internal sealed class PictureEditorControl : Panel
     _colorMaskButton.Text = string.Empty;
     _colorMaskButton.Image = _eyedropperIcon;
     _colorMaskButton.ToolTip = "Pick mask color";
-    SetPercentageSliderValue(_toleranceSlider, null);
-    SetPercentageSliderValue(_transparencySlider, null);
-    SetAdjustmentSliderValue(_brightnessSlider, null);
-    SetAdjustmentSliderValue(_contrastSlider, null);
-    SetAdjustmentSliderValue(_saturationSlider, null);
-    SetPercentageSliderValue(_sharpnessSlider, null);
+    foreach (var (slider, setting) in _settings) SetSliderValue(slider, null, setting.Minimum, 100);
     SetDropValue(_sharpnessAlgorithmDrop, PictureImageProcessor.UnsharpMask,
       PictureImageProcessor.Algorithms);
     SetEnabled(false);
@@ -517,17 +418,12 @@ internal sealed class PictureEditorControl : Panel
     _calibrateScaleButton.Enabled = enabled;
     _scaleContentsCheck.Enabled = enabled;
     _containedObjectsToggle.Enabled = enabled;
-    _brightnessSlider.Enabled = enabled;
-    _contrastSlider.Enabled = enabled;
-    _saturationSlider.Enabled = enabled;
-    _sharpnessSlider.Enabled = enabled;
+    foreach (var slider in _settings.Keys) slider.Enabled = enabled;
     _sharpnessAlgorithmDrop.Enabled = enabled;
     _selfIlluminationCheck.Enabled = enabled;
     _alphaChannelCheck.Enabled = enabled;
     _colorMaskCheck.Enabled = enabled;
     _colorMaskButton.Enabled = enabled;
-    _toleranceSlider.Enabled = enabled;
-    _transparencySlider.Enabled = enabled;
     foreach (Button button in _sliderResetButtons.Values)
       SetResetButtonState(button, enabled);
   }
@@ -1392,40 +1288,73 @@ internal sealed class PictureEditorControl : Panel
       false, targetIds));
   }
 
-  private void QueueSlider(UITimer timer, RhinoSlider slider)
+  private double ReadSlider(RhinoObject obj, RhinoSlider slider, SliderSetting setting)
   {
-    if (_isUpdatingUi)
-      return;
-
-    if (!_sliderTargetIds.ContainsKey(timer))
-      _sliderTargetIds[timer] = CurrentTargetIds();
-    timer.Stop();
-    timer.Start();
+    if (setting.Parameter == null) return PictureSharpnessLevel(obj);
+    if (slider == _saturationSlider && ReadPictureBool(obj, "rdk-texture-adjust-grayscale", true) == true)
+      return -100;
+    var raw = ReadPictureDouble(obj, setting.Parameter, setting.Texture) ?? setting.Offset;
+    return (raw - setting.Offset) / setting.Scale;
   }
 
-  private void WireSlider(RhinoSlider slider, UITimer timer,
-    Action? beforeQueue = null)
+  private void QueueSlider(RhinoSlider slider)
   {
-    slider.PropertyChanged += (_, e) =>
-    {
-      if (_isUpdatingUi || e.PropertyName != nameof(RhinoSlider.Value1))
-        return;
-      SetSliderMixedState(slider, false, SliderValue(slider));
-      SetResetButtonEnabled(slider, slider.Value1);
-      beforeQueue?.Invoke();
-      QueueSlider(timer, slider);
-    };
+    if (_isUpdatingUi || _stopped || _doc == null || _targetIds.Count == 0) return;
+    int value = SliderValue(slider);
+    SetSliderMixedState(slider, false, value);
+    SetResetButtonEnabled(slider, value);
+    bool sharpness = slider == _sharpnessSlider;
+    if (sharpness) InvalidateSharpnessRequest();
+    // Capture the gesture, not the potentially different UI state at timer expiry.
+    _edits[slider] = new SliderEdit(System.Environment.TickCount64 + (sharpness ? 300 : 150),
+      _doc.RuntimeSerialNumber, CurrentTargetIds(), value,
+      sharpness ? _sharpnessAlgorithmDrop.SelectedValue?.ToString() : null);
+    ScheduleSliderTimer();
   }
 
-  private static bool FinishSliderGesture(UITimer timer)
+  private void ScheduleSliderTimer()
   {
-    timer.Stop();
-    if (Mouse.IsSupported && Mouse.IsAnyButtonPressed(MouseButtons.Primary))
+    _sliderTimer.Stop();
+    if (_edits.Count == 0) return;
+    _sliderTimer.Interval = Math.Max(0.025, (_edits.Values.Min(edit => edit.Due) - System.Environment.TickCount64) / 1000.0);
+    _sliderTimer.Start();
+  }
+
+  private void FinishSliderGestures()
+  {
+    if (!Mouse.IsSupported || !Mouse.IsAnyButtonPressed(MouseButtons.Primary))
     {
-      timer.Start();
-      return false;
+      long now = System.Environment.TickCount64;
+      foreach (var (slider, edit) in _edits.Where(pair => pair.Value.Due <= now).ToArray())
+      {
+        _edits.Remove(slider);
+        if (_doc?.RuntimeSerialNumber == edit.Document) ApplySlider(slider, edit);
+      }
     }
-    return true;
+    ScheduleSliderTimer();
+  }
+
+  private void ApplySlider(RhinoSlider slider, SliderEdit edit)
+  {
+    var setting = _settings[slider];
+    if (setting.Parameter == null)
+    {
+      int version = _sharpnessRequestVersion;
+      _sharpnessCancellation?.Cancel();
+      var cancellation = _sharpnessCancellation = new CancellationTokenSource();
+      RunWithBusyIndicator("sharpness", () => ApplySharpnessAsync(edit.Targets, edit.Value,
+        edit.Algorithm ?? PictureImageProcessor.UnsharpMask, version, cancellation), true);
+      return;
+    }
+    var operation = slider == _toleranceSlider ? "color mask" : setting.Name.ToLowerInvariant();
+    RunWithBusyIndicator(operation, () =>
+    {
+      if (_doc?.RuntimeSerialNumber != edit.Document) return;
+      var value = (setting.Parameter, (object)(setting.Offset + edit.Value * setting.Scale));
+      ApplyParameters("Picture " + setting.Name, slider == _saturationSlider
+        ? new[] { ("rdk-texture-adjust-grayscale", (object)false), value } : new[] { value },
+        setting.Texture, false, edit.Targets, changeContext: RenderContent.ChangeContexts.RealTimeUI);
+    });
   }
 
   private void RunWithBusyIndicator(string operationName, Action action,
@@ -1496,31 +1425,23 @@ internal sealed class PictureEditorControl : Panel
     }
   }
 
-  private Button NewSliderResetButton(RhinoSlider slider, UITimer timer,
-    string propertyName, Action? beforeQueue = null)
+  private Button NewSliderResetButton(RhinoSlider slider)
   {
     var button = new Button
     {
       Width = 22,
       Height = RowHeight,
       Image = _resetIcon,
-      ToolTip = $"Reset {propertyName}"
+      ToolTip = "Reset " + _settings[slider].Name.ToLowerInvariant()
     };
-    button.Click += (_, _) => ResetSlider(slider, timer, beforeQueue);
+    button.Click += (_, _) => ResetSlider(slider);
     _sliderResetButtons[slider] = button;
     return button;
   }
 
-  private void ResetSlider(RhinoSlider slider, UITimer timer, Action? beforeQueue)
+  private void ResetSlider(RhinoSlider slider)
   {
-    if (_isUpdatingUi || _doc == null)
-      return;
-    Guid[] targetIds = CurrentTargetIds();
-    if (targetIds.Length == 0)
-      return;
-
-    timer.Stop();
-    _sliderTargetIds[timer] = targetIds;
+    if (_isUpdatingUi || _doc == null || _targetIds.Count == 0) return;
     _isUpdatingUi = true;
     try
     {
@@ -1532,9 +1453,7 @@ internal sealed class PictureEditorControl : Panel
     {
       _isUpdatingUi = false;
     }
-    beforeQueue?.Invoke();
-    SetResetButtonEnabled(slider, 0.0);
-    timer.Start();
+    QueueSlider(slider);
   }
 
   private void SetResetButtonEnabled(RhinoSlider slider, double? value,
@@ -1559,33 +1478,6 @@ internal sealed class PictureEditorControl : Panel
   {
     _sharpnessRequestVersion++;
     _sharpnessCancellation?.Cancel();
-  }
-
-  private void ApplyPercentage(RhinoSlider slider, string parameterName,
-    bool texture, string undoName, double scale, double offset,
-    IReadOnlyCollection<Guid> targetObjectIds)
-  {
-    ApplyParameters(undoName,
-      new[] { (parameterName, (object)(offset + SliderValue(slider) * scale)) }, texture,
-      false, targetObjectIds,
-      changeContext: RenderContent.ChangeContexts.RealTimeUI);
-  }
-
-  private void ApplySaturation(IReadOnlyCollection<Guid> targetObjectIds)
-  {
-    ApplyParameters("Picture Saturation", new[]
-    {
-      ("rdk-texture-adjust-grayscale", (object)false),
-      ("rdk-texture-adjust-saturation", (object)(1.0 + SliderValue(_saturationSlider) * 0.01))
-    }, true, false, targetObjectIds,
-      changeContext: RenderContent.ChangeContexts.RealTimeUI);
-  }
-
-  private IReadOnlyCollection<Guid> TakeSliderTargets(UITimer timer)
-  {
-    if (!_sliderTargetIds.Remove(timer, out Guid[]? targetIds))
-      return Array.Empty<Guid>();
-    return targetIds;
   }
 
   private Guid[] CurrentTargetIds() => _targetIds.Distinct().ToArray();
@@ -1619,6 +1511,7 @@ internal sealed class PictureEditorControl : Panel
     var totalTimer = Stopwatch.StartNew();
     var stageTimer = Stopwatch.StartNew();
     double resolveTargetsMs = 0.0;
+    double isolateMaterialsMs = 0.0;
     double resolveContentsMs = 0.0;
     double beginUndoMs = 0.0;
     double beginChangeMs = 0.0;
@@ -1642,6 +1535,11 @@ internal sealed class PictureEditorControl : Panel
       List<RhinoObject> targetObjects = ResolveTargets(targetObjectIds);
       resolveTargetsMs = stageTimer.Elapsed.TotalMilliseconds;
       targetCount = targetObjects.Count;
+      if (targetCount == 0)
+      {
+        outcome = "no-content";
+        return;
+      }
 
       stageTimer.Restart();
       uint undoRecord = _doc.BeginUndoRecord($"Properties+ {undoName}");
@@ -1650,8 +1548,11 @@ internal sealed class PictureEditorControl : Panel
       try
       {
         Guid[] resolvedTargetIds = targetObjects.Select(obj => obj.Id).ToArray();
+        stageTimer.Restart();
         changed |= EnsureExclusivePictureMaterials(targetObjects);
-        targetObjects = ResolveTargets(resolvedTargetIds);
+        if (changed)
+          targetObjects = ResolveTargets(resolvedTargetIds);
+        isolateMaterialsMs = stageTimer.Elapsed.TotalMilliseconds;
 
         stageTimer.Restart();
         var contents = targetObjects
@@ -1762,7 +1663,8 @@ internal sealed class PictureEditorControl : Panel
       Log.Write("PictureTiming", $"{undoName}: context={changeContext}, outcome={outcome}, "
         + $"requested={targetObjectIds.Count}, targets={targetCount}, contents={contentCount}, "
         + $"writes={parameterWrites}, total={totalTimer.Elapsed.TotalMilliseconds:0.0}ms, "
-        + $"resolve-targets={resolveTargetsMs:0.0}ms, resolve-content={resolveContentsMs:0.0}ms, "
+        + $"resolve-targets={resolveTargetsMs:0.0}ms, material-isolation={isolateMaterialsMs:0.0}ms, "
+        + $"resolve-content={resolveContentsMs:0.0}ms, "
         + $"begin-undo={beginUndoMs:0.0}ms, begin-change={beginChangeMs:0.0}ms, "
         + $"set-parameter={setParameterMs:0.0}ms, end-change={endChangeMs:0.0}ms, "
         + $"attributes={attributesMs:0.0}ms, end-undo={endUndoMs:0.0}ms, "
@@ -1776,29 +1678,38 @@ internal sealed class PictureEditorControl : Panel
       return false;
 
     var targetIds = targets.Select(target => target.Id).ToHashSet();
-    var materialUsers = _doc.Objects.GetObjectList(ObjectType.AnyObject)
-      .Where(obj => obj != null && obj.RenderMaterial != null)
-      .Cast<RhinoObject>()
-      .ToList();
-    bool changed = false;
-    foreach (IGrouping<Guid, RhinoObject> group in targets
-      .Where(target => target.RenderMaterial != null)
-      .GroupBy(target => target.RenderMaterial!.Id))
-    {
-      if (!materialUsers.Any(obj => !targetIds.Contains(obj.Id)
-        && obj.RenderMaterial?.Id == group.Key))
-        continue;
+    var groups = targets.Select(obj => (Object: obj, Material: obj.RenderMaterial))
+      .Where(target => target.Material != null)
+      .GroupBy(target => target.Material!.Id)
+      .ToDictionary(group => group.Key, group => group.ToArray());
+    if (groups.Count == 0)
+      return false;
 
-      RenderMaterial? source = group.First().RenderMaterial;
+    var shared = new HashSet<Guid>();
+    foreach (var obj in _doc.Objects.GetObjectList(ObjectType.AnyObject))
+    {
+      if (obj == null || targetIds.Contains(obj.Id) || obj.RenderMaterial is not { } material ||
+        !groups.ContainsKey(material.Id))
+        continue;
+      shared.Add(material.Id);
+      if (shared.Count == groups.Count)
+        break;
+    }
+
+    bool changed = false;
+    foreach (Guid materialId in shared)
+    {
+      var group = groups[materialId];
+      RenderMaterial? source = group[0].Material;
       RenderMaterial? copy = source?.MakeCopy() as RenderMaterial;
       if (copy == null || !_doc.RenderMaterials.Add(copy))
       {
-        Log.Write($"Copy shared picture material failed: {group.Key}");
+        Log.Write($"Copy shared picture material failed: {materialId}");
         continue;
       }
 
-      foreach (RhinoObject target in group)
-        changed |= _doc.Objects.ModifyRenderMaterial(target.Id, copy);
+      foreach (var target in group)
+        changed |= _doc.Objects.ModifyRenderMaterial(target.Object.Id, copy);
     }
     return changed;
   }
@@ -2392,18 +2303,6 @@ internal sealed class PictureEditorControl : Panel
   {
     checkBox.ThreeState = !value.HasValue;
     checkBox.Checked = value;
-  }
-
-  private void SetPercentageSliderValue(RhinoSlider slider,
-    SliderValueSummary? summary)
-  {
-    SetSliderValue(slider, summary, 0, 100);
-  }
-
-  private void SetAdjustmentSliderValue(RhinoSlider slider,
-    SliderValueSummary? summary)
-  {
-    SetSliderValue(slider, summary, -100, 100);
   }
 
   private void SetSliderValue(RhinoSlider slider, SliderValueSummary? summary,

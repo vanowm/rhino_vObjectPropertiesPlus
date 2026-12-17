@@ -1,34 +1,37 @@
 using System.Globalization;
-using System.Reflection;
 using Rhino;
 using Rhino.DocObjects;
 using Rhino.Geometry;
 
 namespace vObjectPropertiesPlus.Helpers;
 
-internal sealed record PartDataTarget(string Key, string Name, Guid BoundaryId, Plane Frame);
+internal sealed record PartDataTarget(string Key, string Name, Guid BoundaryId)
+{
+  internal Guid[] Members { get; init; } = [];
+  internal string[] LegacyKeys { get; init; } = [];
+}
 
 internal static class PartDataTargets
 {
-  private const int BoundarySamples = 17;
-  private const double BoundaryToleranceFactor = 2.0;
   private const string ReferenceLayer = "Reference";
   private const string TableGroupIdKey = "vNest.tableGroupId"; // Identifies the actual owning table group, even in a larger selection.
 
   internal sealed record PlacedPart(string Table, double? Angle, double? X, double? Y, bool? Flipped);
   private sealed record PlacedTable(string Name, Plane Frame);
 
-  internal static IReadOnlyDictionary<string, PlacedPart> ReadPlacements(RhinoDoc doc, IReadOnlyList<PartDataTarget> targets)
+  internal static IReadOnlyDictionary<string, PlacedPart> ReadPlacements(RhinoDoc doc,
+    IReadOnlyList<PartDataTarget> targets, PartMembershipIndex membership)
   {
     var result = new Dictionary<string, PlacedPart>(StringComparer.Ordinal);
     var tables = new Dictionary<int, PlacedTable?>();
-    MethodInfo? readFrame = null;
-    bool lookedUpFrame = false;
+    var readFrame = VToolsApi.Current?.ReadTableFrame;
     foreach (var target in targets)
     {
       if (doc.Objects.FindId(target.BoundaryId) is not {} boundary
         || string.IsNullOrEmpty(boundary.Attributes.GetUserString("vNest.part"))) continue;
-      var table = (boundary.Attributes.GetGroupList() ?? Array.Empty<int>()).Select(ReadTable).OfType<PlacedTable>().FirstOrDefault();
+      int parent = membership.ParentOf(target);
+      var table = parent >= 0 ? ReadTable(parent)
+        : (boundary.Attributes.GetGroupList() ?? []).Select(ReadTable).OfType<PlacedTable>().FirstOrDefault();
       if (table == null) continue;
       var bounds = table.Frame.IsValid && boundary.Geometry is Curve { IsClosed: true } outline
         ? outline.GetBoundingBox(table.Frame) : BoundingBox.Unset;
@@ -45,36 +48,28 @@ internal static class PartDataTargets
       if (tables.TryGetValue(index, out var known)) return known;
       tables[index] = null;
       if (index < 0 || index >= doc.Groups.Count || doc.Groups[index] is not { IsDeleted: false } group) return null;
-      var border = (doc.Groups.GroupMembers(index) ?? Array.Empty<RhinoObject>()).FirstOrDefault(obj =>
-        obj.Geometry is Curve && (obj.Attributes.GetUserString("vNest.role") == "table-border" || obj.Attributes.Name == "NestTable")
-        && (!Guid.TryParse(obj.Attributes.GetUserString(TableGroupIdKey), out var owner) || owner == group.Id));
-      if (border == null) return null;
+      bool IsBorder(RhinoObject obj) =>
+        (obj.Attributes.GetUserString("vNest.role") == "table-border" || obj.Attributes.Name == "NestTable")
+        && (!Guid.TryParse(obj.Attributes.GetUserString(TableGroupIdKey), out var owner) || owner == group.Id)
+        && obj.Geometry is Curve;
+      Guid borderId = membership.TableBorder(index);
+      var border = borderId == Guid.Empty ? null : doc.Objects.FindId(borderId);
+      if (border == null || border.IsDeleted || !IsBorder(border) || border.Attributes.GetGroupList()?.Contains(index) != true)
+      {
+        border = doc.Groups.GroupMembers(index)?.FirstOrDefault(IsBorder);
+        if (border == null) return null;
+        membership.RememberTableBorder(index, border.Id);
+      }
 
-      if (!lookedUpFrame)
-      {
-        readFrame = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(assembly => assembly.GetName().Name == "vTools")
-          ?.GetType("vTools.Commands.vNest")?.GetMethod("TryGetPlacedTableFrame",
-            new[] { typeof(RhinoDoc), typeof(RhinoObject), typeof(Plane).MakeByRefType() });
-        lookedUpFrame = true;
-      }
       var frame = Plane.Unset;
-      if (readFrame != null)
+      try
       {
-        try
-        {
-          var args = new object[] { doc, border, Plane.Unset };
-          if (readFrame.Invoke(null, args) is true && args[2] is Plane placedFrame) frame = placedFrame;
-        }
-        catch (TargetInvocationException ex) { Log.Write("PartData", $"Cannot read table coordinates: {ex.GetBaseException().Message}"); }
+        if (readFrame != null && readFrame(doc, border, out var placedFrame)) frame = placedFrame;
       }
+      catch (Exception ex) { Log.Write("PartData", $"Cannot read table coordinates: {ex.GetBaseException().Message}"); }
       string? name = border.Attributes.GetUserString("vNest.tableName");
       return tables[index] = new(string.IsNullOrWhiteSpace(name) ? group.Name : name, frame);
     }
-  }
-
-  private sealed record Region(Curve Outline, Plane Plane, IReadOnlyList<RhinoObject> Objects)
-  {
-    internal BoundingBox Bounds { get; } = Outline.GetBoundingBox(Plane);
   }
 
   internal static bool IsCandidate(RhinoObject obj)
@@ -110,27 +105,95 @@ internal static class PartDataTargets
       or "table-label-divider" or "table-material-frame" or "table-header-fill" or "table-solver-info"
     || obj.Attributes.Name == "NestTable";
 
-  internal static IReadOnlyList<PartDataTarget> Resolve(RhinoDoc doc, IReadOnlyList<RhinoObject> selection)
+  internal static async Task<IReadOnlyList<PartDataTarget>> ResolveAsync(RhinoDoc doc,
+    IReadOnlyList<RhinoObject> selection, PartMembershipIndex index, Func<Task> checkpoint)
   {
-    var geometry = ResolveGeometry(doc, selection);
-    var stored = ResolveStored(doc, selection);
-    if (stored.Count == 0) return geometry;
-    var resolved = geometry.ToDictionary(target => target.Key, StringComparer.Ordinal);
-    var byBoundary = geometry.ToLookup(target => target.BoundaryId);
-    var explicitParts = stored.Select(target => resolved.GetValueOrDefault(target.Key)
-      ?? (!HasRecord(doc, target.Key) ? byBoundary[target.BoundaryId].FirstOrDefault() : null) ?? target).ToArray();
-    var boundaries = explicitParts.Select(target => target.BoundaryId).ToHashSet();
-    return explicitParts.Concat(geometry.Where(target => !boundaries.Contains(target.BoundaryId)))
-      .DistinctBy(target => target.Key).ToArray();
+    var groups = new Dictionary<int, RhinoObject[]>();
+    RhinoObject[] Members(int index)
+    {
+      if (!groups.TryGetValue(index, out var result))
+        groups[index] = result = doc.Groups.GroupMembers(index) ?? [];
+      return result;
+    }
+    var sizes = new Dictionary<int, int>();
+    int GroupSize(int group)
+    {
+      if (!sizes.TryGetValue(group, out int count))
+        sizes[group] = count = group >= 0 && group < doc.Groups.Count && !doc.Groups[group].IsDeleted
+          ? doc.Groups.GroupObjectCount(group) : 0;
+      return count;
+    }
+    var fingerprints = new Dictionary<int, byte[]>();
+    var geometry = await ResolveGeometry(doc, selection, Members, GroupSize, index, fingerprints, checkpoint);
+    var confirmed = geometry.Select(target => target.Key).ToHashSet(StringComparer.Ordinal);
+    var stored = await ResolveStored(doc, selection, Members, confirmed, checkpoint);
+    var targets = PreferGeometryRecords(geometry, stored);
+    var resolved = targets.ToDictionary(target => target.Key, StringComparer.Ordinal);
+    var seen = new HashSet<Guid>();
+    var shared = new HashSet<Guid>();
+    foreach (var target in targets)
+      foreach (var id in target.Members)
+        if (!seen.Add(id)) shared.Add(id);
+    var verified = new List<(int Group, PartDataTarget Target, int Parent)>();
+    foreach (var (group, members) in groups)
+    {
+      await checkpoint();
+      if (members.Length == 0 || doc.Groups[group] is not { IsDeleted: false } owner) continue;
+      string key = GroupKey(owner.Id);
+      if (!confirmed.Contains(key) || !resolved.TryGetValue(key, out var target) ||
+        target.Members.Length != members.Length) continue;
+      var ids = target.Members.ToHashSet();
+      if (ids.Count != members.Length || !ids.Contains(target.BoundaryId) || ids.Overlaps(shared) ||
+        members.Any(member => !ids.Remove(member.Id))) continue;
+      if (PartMembershipIndex.TryGetParent(group, members.Length,
+        members.Select(member => member.Attributes.GetGroupList()), GroupSize, out int parent))
+        verified.Add((group, target, parent));
+    }
+    await checkpoint();
+    foreach (var (group, target, parent) in verified)
+    {
+      index.Remember(group, target, parent);
+      if (fingerprints.TryGetValue(group, out var fingerprint))
+        PartIdentityCache.Current.Remember(fingerprint, target.BoundaryId);
+    }
+    return targets;
   }
 
-  private static List<PartDataTarget> ResolveStored(RhinoDoc doc, IReadOnlyList<RhinoObject> selection)
+  internal static IReadOnlyList<PartDataTarget> PreferGeometryRecords(IReadOnlyList<PartDataTarget> geometry, IReadOnlyList<PartDataTarget> stored)
+  {
+    var byKey = geometry.Select(target => target.Key).ToHashSet(StringComparer.Ordinal);
+    ILookup<Guid, PartDataTarget>? byMember = null;
+    var aliases = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+    var unresolved = new List<PartDataTarget>();
+    foreach (var target in stored)
+    {
+      if (byKey.Contains(target.Key)) continue;
+      byMember ??= geometry.SelectMany(part => part.Members.Append(part.BoundaryId).Distinct().Select(id => (Id: id, Target: part)))
+        .ToLookup(entry => entry.Id, entry => entry.Target);
+      var owners = byMember[target.BoundaryId].Take(2).ToArray();
+      if (owners.Length != 1 || target.Members.Any(id => !owners[0].Members.Contains(id) && id != owners[0].BoundaryId))
+      { unresolved.Add(target); continue; }
+      string key = owners[0].Key;
+      if (!aliases.TryGetValue(key, out var keys)) aliases[key] = keys = [];
+      keys.Add(target.Key);
+    }
+    return geometry.Select(target => target with
+      { LegacyKeys = new[] { BoundaryKey(target.BoundaryId) }.Concat(aliases.GetValueOrDefault(target.Key) ?? [])
+        .Where(key => key != target.Key).Distinct(StringComparer.Ordinal).ToArray() })
+      .Concat(unresolved).DistinctBy(target => target.Key).ToArray();
+  }
+
+  private sealed record StoredGroup(string Key, string Name, RhinoObject[] Members);
+
+  private static async Task<List<PartDataTarget>> ResolveStored(RhinoDoc doc, IReadOnlyList<RhinoObject> selection,
+    Func<int, RhinoObject[]> membersOf, HashSet<string> confirmed, Func<Task> checkpoint)
   {
     var result = new Dictionary<string, PartDataTarget>(StringComparer.Ordinal);
-    var groupRecords = new Dictionary<int, (string Key, RhinoObject Boundary, string Name, int Count)?>();
+    var groupRecords = new Dictionary<int, StoredGroup?>();
     foreach (var obj in selection.Where(obj => !obj.IsDeleted && !IsTableDecoration(obj)))
     {
-      var groups = new List<(string Key, RhinoObject Boundary, string Name, int Count)>();
+      await checkpoint();
+      StoredGroup? smallest = null;
       foreach (int index in obj.Attributes.GetGroupList() ?? Array.Empty<int>())
       {
         if (!groupRecords.TryGetValue(index, out var record))
@@ -141,23 +204,22 @@ internal static class PartDataTargets
             string key = GroupKey(group.Id);
             if (HasRecord(doc, key))
             {
-              var members = (doc.Groups.GroupMembers(index) ?? Array.Empty<RhinoObject>()).Where(member => !member.IsDeleted).ToArray();
+              var members = membersOf(index).Where(member => !member.IsDeleted).ToArray();
               if (members.Length > 0 && !members.Any(IsTableDecoration))
-              {
-                var boundary = members.OrderByDescending(HasType).ThenByDescending(IsSeamAllowance)
-                  .ThenByDescending(member => member.Geometry is Curve { IsClosed: true }).First();
-                record = (key, boundary, group.Name, members.Length);
-              }
+                record = new StoredGroup(key, group.Name, members);
             }
           }
           groupRecords[index] = record;
         }
-        if (record.HasValue) groups.Add(record.Value);
+        if (record != null && (smallest == null || record.Members.Length < smallest.Members.Length))
+          smallest = record;
       }
-      if (groups.Count > 0)
+      if (smallest != null)
       {
-        var group = groups.OrderBy(item => item.Count).First();
-        Add(group.Key, group.Boundary, group.Name);
+        if (confirmed.Contains(smallest.Key) || result.ContainsKey(smallest.Key)) continue;
+        var boundary = smallest.Members.OrderByDescending(HasType).ThenByDescending(IsSeamAllowance)
+          .ThenByDescending(member => member.Geometry is Curve { IsClosed: true }).First();
+        Add(smallest.Key, boundary, smallest.Name, smallest.Members.Select(member => member.Id).ToArray());
       }
       else
       {
@@ -167,259 +229,168 @@ internal static class PartDataTargets
     }
     return result.Values.ToList();
 
-    void Add(string key, RhinoObject boundary, string name)
+    void Add(string key, RhinoObject boundary, string name, Guid[]? members = null)
     {
       if (string.IsNullOrWhiteSpace(name)) name = "Part " + boundary.Id.ToString("N")[..8];
-      result.TryAdd(key, new PartDataTarget(key, PartDataStore.PartName(doc, key, name), boundary.Id, Plane.Unset));
+      result.TryAdd(key, new PartDataTarget(key, name, boundary.Id) { Members = members ?? [boundary.Id] });
     }
   }
 
-  private static IReadOnlyList<PartDataTarget> ResolveGeometry(RhinoDoc doc, IReadOnlyList<RhinoObject> selection)
+  private static async Task<IReadOnlyList<PartDataTarget>> ResolveGeometry(RhinoDoc doc,
+    IReadOnlyList<RhinoObject> selection, Func<int, RhinoObject[]> membersOf, Func<int, int> groupSize,
+    PartMembershipIndex index, Dictionary<int, byte[]> fingerprints, Func<Task> checkpoint)
   {
-    var originals = selection.Where(Supported).ToList();
-    var originalIds = originals.Select(obj => obj.Id).ToHashSet();
-    var objects = originals.ToDictionary(obj => obj.Id);
-    var members = new Dictionary<int, RhinoObject[]>();
-    RhinoObject[] Members(int index)
+    var originalIds = new HashSet<Guid>();
+    var objects = new Dictionary<Guid, RhinoObject>(selection.Count);
+    var groups = new List<int[]>(selection.Count);
+    foreach (var obj in selection)
     {
-      if (!members.TryGetValue(index, out var result))
-        members[index] = result = doc.Groups.GroupMembers(index) ?? Array.Empty<RhinoObject>();
-      return result;
+      await checkpoint();
+      if (!Supported(obj) || !objects.TryAdd(obj.Id, obj)) continue;
+      originalIds.Add(obj.Id);
+      groups.Add((obj.Attributes.GetGroupList() ?? [])
+        .Where(index => index >= 0 && index < doc.Groups.Count && !doc.Groups[index].IsDeleted)
+        .OrderBy(groupSize).ToArray());
     }
-    var groups = originals.Select(obj => (obj.Attributes.GetGroupList() ?? Array.Empty<int>())
-      .Where(index => index >= 0 && index < doc.Groups.Count && !doc.Groups[index].IsDeleted)
-      .OrderBy(index => Members(index).Length).ToArray()).ToArray();
 
     // vNest identifies the smallest complete part group, not an enclosing assembly.
     int levels = Math.Max(1, groups.Select(list => list.Length).DefaultIfEmpty().Max());
+    var api = VToolsApi.Current;
+    if (api?.Parts == null && api?.PartSteps == null) return [];
+    var expanded = new HashSet<int>();
     for (int level = 0; level < levels; level++)
     {
-      if (groups.Any(list => list.Length > level))
+      foreach (var list in groups)
       {
-        foreach (var list in groups.Where(list => list.Length > level))
-          foreach (var member in Members(list[level]).Where(Supported))
-            objects.TryAdd(member.Id, member);
+        if (list.Length <= level || !expanded.Add(list[level])) continue;
+        foreach (var member in membersOf(list[level]))
+        {
+          await checkpoint();
+          if (!objects.ContainsKey(member.Id) && Supported(member))
+            objects.Add(member.Id, member);
+        }
       }
-      var targets = Capture(doc, objects.Values.ToList(), originalIds, Members);
+      if (level == 0 && await TryReuseGroups(doc, objects, originalIds, expanded, membersOf, groupSize,
+        index, fingerprints, api, checkpoint) is { } reused) return reused;
+      if (level != 0) fingerprints.Clear();
+      var targets = await CaptureShared(doc, objects, originalIds, api, checkpoint);
       if (targets.Count > 0)
         return targets;
     }
-    return Array.Empty<PartDataTarget>();
+    return [];
   }
 
-  private static List<PartDataTarget> Capture(RhinoDoc doc, List<RhinoObject> objects,
-    HashSet<Guid> originalIds, Func<int, RhinoObject[]> members)
+  // A loose detail can belong to another selected region. Only split the read
+  // when both the reused and newly discovered groups account for every member.
+  private static async Task<List<PartDataTarget>?> TryReuseGroups(RhinoDoc doc,
+    Dictionary<Guid, RhinoObject> objects, HashSet<Guid> originalIds, HashSet<int> expanded,
+    Func<int, RhinoObject[]> membersOf, Func<int, int> size, PartMembershipIndex index,
+    Dictionary<int, byte[]> fingerprints, VToolsApi api, Func<Task> checkpoint)
   {
-    double tolerance = doc.ModelAbsoluteTolerance;
-    var regions = new List<Region>();
-    var targets = new List<PartDataTarget>();
-    try
+    if (expanded.Count == 0) return null;
+    var order = new List<string>(expanded.Count);
+    var found = new Dictionary<string, PartDataTarget>(StringComparer.Ordinal);
+    var pending = new Dictionary<string, Guid[]>(StringComparer.Ordinal);
+    var candidates = new Dictionary<int, byte[]>();
+    var covered = new HashSet<Guid>();
+    int restored = 0;
+    foreach (int group in expanded)
     {
-      var buckets = objects.GroupBy(obj => (obj.Attributes.GetGroupList() ?? Array.Empty<int>())
-        .Where(index => index >= 0 && index < doc.Groups.Count && !doc.Groups[index].IsDeleted)
-        .OrderBy(index => members(index).Length).FirstOrDefault(-1));
-      foreach (var bucket in buckets)
-        AddRegions(doc, bucket.ToList(), regions, tolerance);
-      if (regions.Count == 0)
-        AddRegions(doc, objects, regions, tolerance);
-      if (regions.Count == 0)
-        return targets;
-
-      var assignments = regions.Select(_ => new List<RhinoObject>()).ToArray();
-      foreach (var obj in objects)
+      await checkpoint();
+      var members = membersOf(group);
+      if (!PartMembershipIndex.TryGetParent(group, members.Length,
+        members.Select(obj => obj.Attributes.GetGroupList()), size, out int parent)) return null;
+      Guid groupId = doc.Groups[group].Id;
+      string key = GroupKey(groupId);
+      var ids = members.Select(member => member.Id).ToArray();
+      if (ids.Any(id => !objects.ContainsKey(id) || !covered.Add(id))) return null;
+      order.Add(key);
+      if (index.GroupTarget(group) is { } known && known.Key == key &&
+        known.Members.Length == ids.Length && known.Members.ToHashSet().SetEquals(ids))
       {
-        var point = RepresentativePoint(obj.Geometry);
-        var bucket = Enumerable.Range(0, regions.Count).Where(index => regions[index].Objects.Contains(obj)).ToArray();
-        var choices = bucket.Where(index => Contains(regions[index], point, tolerance)).ToArray();
-        if (choices.Length == 0)
-          choices = Enumerable.Range(0, regions.Count).Where(index => !bucket.Contains(index)
-            && Contains(regions[index], point, tolerance)).ToArray();
-        if (choices.Length == 0)
-          choices = bucket.Length > 0 ? bucket : Enumerable.Range(0, regions.Count).ToArray();
-        int best = choices.OrderBy(index => Distance(regions[index].Outline, point)).First();
-        assignments[best].Add(obj);
+        found.Add(key, known);
+        continue;
       }
 
-      for (int i = 0; i < regions.Count; i++)
+      if (api.PartReaderStamp.Value is { } stamp && PartIdentityCache.Fingerprint(doc, stamp, groupId,
+        parent < 0 ? Guid.Empty : doc.Groups[parent].Id, members) is { } fingerprint)
       {
-        var items = assignments[i];
-        if (!items.Any(obj => originalIds.Contains(obj.Id)))
-          continue;
-        var region = regions[i];
-        var boundary = items.Where(obj => obj.Geometry is Curve curve && Coincident(curve, region.Outline, tolerance))
-          .OrderByDescending(IsSeamAllowance)
-          .ThenByDescending(obj => ((Curve)obj.Geometry).GetLength()).FirstOrDefault();
-        if (boundary == null)
-          continue;
-        var ids = items.Select(obj => obj.Id).ToHashSet();
-        int groupIndex = (boundary.Attributes.GetGroupList() ?? Array.Empty<int>())
-          .Where(index => index >= 0 && index < doc.Groups.Count && !doc.Groups[index].IsDeleted)
-          .OrderBy(index => members(index).Length)
-          .FirstOrDefault(index => members(index).Length > 0 && members(index).All(obj => ids.Contains(obj.Id)), -1);
-        string key = groupIndex >= 0 ? GroupKey(doc.Groups[groupIndex].Id) : BoundaryKey(boundary.Id);
-        var label = items.Where(obj => obj.Geometry is TextEntity text && !string.IsNullOrWhiteSpace(text.PlainText))
-          .OrderByDescending(obj => LeafLayer(doc, obj) == ReferenceLayer)
-          .ThenByDescending(obj =>
-          {
-            var bounds = obj.Geometry.GetBoundingBox(region.Plane);
-            return (bounds.Max.X - bounds.Min.X) * (bounds.Max.Y - bounds.Min.Y);
-          }).FirstOrDefault();
-        string name = groupIndex >= 0 ? doc.Groups[groupIndex].Name : boundary.Attributes.Name;
-        if (label?.Geometry is TextEntity textLabel)
-          name = System.Text.RegularExpressions.Regex.Replace(textLabel.PlainText, @"\s+", " ").Trim();
-        if (string.IsNullOrWhiteSpace(name))
-          name = "Part " + boundary.Id.ToString("N")[..8];
-        name = PartDataStore.PartName(doc, key, name);
-        var x = region.Outline.TangentAtStart;
-        x -= region.Plane.Normal * (x * region.Plane.Normal);
-        if (!x.Unitize())
-          x = region.Plane.XAxis;
-        var frame = new Plane(region.Outline.PointAtStart, x, Vector3d.CrossProduct(region.Plane.Normal, x));
-        targets.Add(new PartDataTarget(key, name, boundary.Id, frame));
-      }
-      return targets.DistinctBy(target => target.Key).ToList();
-    }
-    catch (Exception ex)
-    {
-      Log.Write("PartData", $"Part discovery failed: {ex.Message}");
-      return new List<PartDataTarget>();
-    }
-    finally
-    {
-      foreach (var region in regions)
-        region.Outline.Dispose();
-    }
-  }
-
-  private static void AddRegions(RhinoDoc doc, List<RhinoObject> objects, List<Region> regions, double tolerance)
-  {
-    var curves = objects.Select(obj => obj.Geometry).OfType<Curve>().ToArray();
-    if (curves.Length == 0)
-      return;
-    var closed = objects.Where(obj => obj.Geometry is Curve { IsClosed: true } curve
-      && curve.TryGetPlane(out _, tolerance)).ToArray();
-    var cutting = closed.Where(obj => !LeafLayer(doc, obj).Equals(ReferenceLayer, StringComparison.OrdinalIgnoreCase)).ToArray();
-    if (cutting.Length > 0)
-      closed = cutting;
-    var loops = closed.Select(obj => ((Curve)obj.Geometry).DuplicateCurve()).ToList();
-    try
-    {
-      if (objects.Any(IsSeamAllowance))
-        loops.AddRange(SeamLoops(doc, objects, tolerance));
-      if (loops.Count == 0)
-        loops.AddRange(BooleanLoops(curves, tolerance));
-      foreach (var candidate in loops)
-      {
-        if (!candidate.IsClosed || !candidate.TryGetPlane(out var plane, tolerance))
-          continue;
-        using var mass = AreaMassProperties.Compute(candidate);
-        if (mass == null || mass.Area <= tolerance * tolerance)
-          continue;
-        if (loops.Any(other => !ReferenceEquals(candidate, other) && ContainsCurve(other, candidate, tolerance)))
-          continue;
-        var reference = doc.Views.ActiveView?.ActiveViewport.ConstructionPlane() ?? plane;
-        var normal = plane.Normal;
-        if (normal * reference.Normal < 0)
-          normal = -normal;
-        var x = reference.XAxis - (reference.XAxis * normal) * normal;
-        if (!x.Unitize())
+        candidates[group] = fingerprint;
+        Guid boundary = PartIdentityCache.Current.Find(fingerprint, ids);
+        if (boundary != Guid.Empty && objects[boundary].Geometry is Curve)
         {
-          x = reference.YAxis - (reference.YAxis * normal) * normal;
-          x.Unitize();
+          found.Add(key, GeometryTarget(doc, objects, key, objects[boundary], ids));
+          restored++;
+          continue;
         }
-        regions.Add(new Region(candidate.DuplicateCurve(), new Plane(plane.Origin, x,
-          Vector3d.CrossProduct(normal, x)), objects));
+      }
+      pending.Add(key, ids);
+    }
+    if (covered.Count != objects.Count) return null;
+    foreach (var pair in candidates) fingerprints.Add(pair.Key, pair.Value);
+    if (found.Count == 0) return null;
+    if (pending.Count != 0)
+    {
+      var missing = pending.Values.SelectMany(ids => ids).ToHashSet();
+      var subset = objects.Where(pair => missing.Contains(pair.Key)).ToDictionary(pair => pair.Key, pair => pair.Value);
+      var fresh = await CaptureShared(doc, subset, originalIds, api, checkpoint);
+      if (fresh.Count != pending.Count) return null;
+      foreach (var part in fresh)
+      {
+        if (!pending.TryGetValue(part.Key, out var ids) || !ids.Contains(part.BoundaryId) ||
+          ids.Length != part.Members.Length || !ids.ToHashSet().SetEquals(part.Members) ||
+          !found.TryAdd(part.Key, part)) return null;
       }
     }
-    finally
-    {
-      foreach (var loop in loops)
-        loop.Dispose();
-    }
+    Log.Write("PartData", $"groups={found.Count}, restored={restored}, memory={found.Count - restored - pending.Count}, scanned={pending.Count}");
+    return order.Select(key => found[key]).ToList();
   }
 
-  private static List<Curve> SeamLoops(RhinoDoc doc, List<RhinoObject> objects, double tolerance)
+  private static PartDataTarget GeometryTarget(RhinoDoc doc, Dictionary<Guid, RhinoObject> objects,
+    string key, RhinoObject boundary, Guid[] members)
   {
-    var seamCurves = objects.Where(IsSeamAllowance).Select(obj => (Curve)obj.Geometry).ToArray();
-    var joined = Curve.JoinCurves(seamCurves, tolerance) ?? Array.Empty<Curve>();
-    if (joined.Length > 0 && joined.All(curve => curve.IsClosed && curve.TryGetPlane(out _, tolerance)))
-      return joined.ToList();
-    foreach (var curve in joined)
-      curve.Dispose();
+    Guid boundaryId = boundary.Id;
+    var label = members.Select(id => objects.GetValueOrDefault(id)).OfType<RhinoObject>()
+      .Where(obj => obj.Geometry is TextEntity text && !string.IsNullOrWhiteSpace(text.PlainText))
+      .OrderByDescending(obj => LeafLayer(doc, obj) == ReferenceLayer)
+      .ThenByDescending(obj => ((TextEntity)obj.Geometry).TextHeight).FirstOrDefault();
+    string name = label?.Geometry is TextEntity tag ? System.Text.RegularExpressions.Regex.Replace(tag.PlainText, @"\s+", " ").Trim()
+      : (boundary.Attributes.GetGroupList() ?? []).Where(index => doc.Groups[index] is { IsDeleted: false } group && GroupKey(group.Id) == key)
+        .Select(index => doc.Groups[index].Name).FirstOrDefault() ?? boundary.Attributes.Name;
+    if (string.IsNullOrWhiteSpace(name)) name = "Part " + boundaryId.ToString("N")[..8];
+    return new(key, name, boundaryId) { Members = members };
+  }
 
-    // Partial allowances close against finished edges, including sections with zero allowance.
-    var cuttingCurves = objects.Where(obj => IsSeamAllowance(obj)
-      || !string.IsNullOrEmpty(obj.Attributes.GetUserString("vSeam.sourceOwner"))
-      || !LeafLayer(doc, obj).Equals(ReferenceLayer, StringComparison.OrdinalIgnoreCase))
-      .Select(obj => obj.Geometry).OfType<Curve>().ToArray();
-    var regions = BooleanLoops(cuttingCurves, tolerance);
+  private static async Task<List<PartDataTarget>> CaptureShared(RhinoDoc doc, Dictionary<Guid, RhinoObject> objects,
+    HashSet<Guid> originalIds, VToolsApi api, Func<Task> checkpoint)
+  {
     try
     {
-      return regions.Count > 0
-        ? (Curve.CreateBooleanUnion(regions, tolerance) ?? Array.Empty<Curve>()).ToList()
-        : new List<Curve>();
+      var ids = objects.Keys.ToArray();
+      var parts = new List<(string Key, Guid Boundary, Guid[] Members)>();
+      if (api.PartSteps != null)
+      {
+        foreach (var step in api.PartSteps(doc, ids))
+        {
+          if (step.HasValue) parts.Add(step.Value);
+          await checkpoint();
+        }
+      }
+      else if (api.Parts != null) parts.AddRange(api.Parts(doc, ids));
+      else return [];
+      var targets = new List<PartDataTarget>();
+      foreach (var (key, boundaryId, members) in parts)
+      {
+        await checkpoint();
+        if (!members.Any(originalIds.Contains) || !objects.TryGetValue(boundaryId, out var boundary)) continue;
+        targets.Add(GeometryTarget(doc, objects, key, boundary, members));
+      }
+      return targets;
     }
-    finally
-    {
-      foreach (var region in regions)
-        region.Dispose();
-    }
+    catch (OperationCanceledException) { throw; }
+    catch (Exception ex) { Log.Write("PartData", $"Shared vNest part discovery unavailable: {ex.GetBaseException().Message}"); return []; }
   }
-
-  private static List<Curve> BooleanLoops(Curve[] curves, double tolerance)
-  {
-    var points = curves.SelectMany(curve => new[] { 0.0, 0.25, 0.5, 0.75, 1.0 }
-      .Select(fraction => curve.PointAt(curve.Domain.ParameterAt(fraction))));
-    if (Plane.FitPlaneToPoints(points, out var plane) != PlaneFitResult.Success
-      || curves.Any(curve => !curve.IsInPlane(plane, tolerance)))
-      return new List<Curve>();
-    using var regions = Curve.CreateBooleanRegions(curves, plane, true, tolerance);
-    return regions == null ? new List<Curve>() : Enumerable.Range(0, regions.RegionCount)
-      .SelectMany(regions.RegionCurves).ToList();
-  }
-
-  private static bool ContainsCurve(Curve outer, Curve inner, double tolerance)
-  {
-    if (!outer.TryGetPlane(out var plane, tolerance))
-      return false;
-    using var projection = Curve.ProjectToPlane(inner, plane);
-    using var outerMass = AreaMassProperties.Compute(outer);
-    using var innerMass = AreaMassProperties.Compute(projection ?? inner);
-    return outerMass != null && innerMass != null && outerMass.Area > innerMass.Area + tolerance * tolerance
-      && Enumerable.Range(0, BoundarySamples).All(index => outer.Contains(
-        (projection ?? inner).PointAtNormalizedLength(index / (double)(BoundarySamples - 1)), plane, tolerance)
-          is PointContainment.Inside or PointContainment.Coincident);
-  }
-
-  private static bool Contains(Region region, Point3d point, double tolerance)
-  {
-    var delta = point - region.Plane.Origin;
-    double x = delta * region.Plane.XAxis, y = delta * region.Plane.YAxis;
-    double padding = tolerance * BoundaryToleranceFactor;
-    return x >= region.Bounds.Min.X - padding && x <= region.Bounds.Max.X + padding
-      && y >= region.Bounds.Min.Y - padding && y <= region.Bounds.Max.Y + padding
-      && region.Outline.Contains(point, region.Plane, padding) is PointContainment.Inside or PointContainment.Coincident;
-  }
-
-  private static bool Coincident(Curve curve, Curve boundary, double tolerance) =>
-    Enumerable.Range(0, BoundarySamples).All(index =>
-    {
-      var point = curve.PointAtNormalizedLength(index / (double)(BoundarySamples - 1));
-      return boundary.ClosestPoint(point, out var parameter)
-        && point.DistanceTo(boundary.PointAt(parameter)) <= tolerance * BoundaryToleranceFactor;
-    });
 
   private static string LeafLayer(RhinoDoc doc, RhinoObject obj) => obj.Attributes.LayerIndex >= 0
     && obj.Attributes.LayerIndex < doc.Layers.Count ? doc.Layers[obj.Attributes.LayerIndex].FullPath.Split("::").Last() : "";
-
-  private static Point3d RepresentativePoint(GeometryBase geometry) => geometry switch
-  {
-    Rhino.Geometry.Point point => point.Location,
-    TextDot dot => dot.Point,
-    Curve curve => curve.PointAtNormalizedLength(0.5),
-    _ => geometry.GetBoundingBox(true).Center
-  };
-
-  private static double Distance(Curve curve, Point3d point) => curve.ClosestPoint(point, out var parameter)
-    ? point.DistanceTo(curve.PointAt(parameter)) : double.PositiveInfinity;
 }

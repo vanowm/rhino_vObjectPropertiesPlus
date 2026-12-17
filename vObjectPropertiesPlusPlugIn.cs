@@ -73,6 +73,7 @@ public class vObjectPropertiesPlusPlugIn : PlugIn
 
   private static void OnRhinoClosing(object? sender, EventArgs e)
   {
+    Helpers.PartIdentityCache.SaveOnClose();
     Helpers.NestTableGumball.Stop();
     Helpers.PictureImageProcessor.CleanupTemporaryFiles();
   }

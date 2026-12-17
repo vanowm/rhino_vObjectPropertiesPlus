@@ -44,7 +44,7 @@ internal static class NestTableGumball
     Reset();
   }
 
-  internal static Guid[] FrameSelection(RhinoDoc doc, IReadOnlyList<RhinoObject> selection)
+  internal static Guid[] FrameSelection(RhinoDoc doc, IEnumerable<RhinoObject> selection)
   {
     var frames = new List<RhinoObject>();
     var labels = new List<RhinoObject>();
@@ -78,7 +78,7 @@ internal static class NestTableGumball
     }
   }
 
-  internal static void UpdateSelection(RhinoDoc? doc, IReadOnlyList<RhinoObject> selection)
+  internal static void UpdateSelection(RhinoDoc? doc, IEnumerable<RhinoObject> selection)
   {
     var frames = doc == null ? Array.Empty<Guid>() : FrameSelection(doc, selection);
     if (_documentSerial == (doc?.RuntimeSerialNumber ?? 0) && _frames.SetEquals(frames)) return;
@@ -121,20 +121,28 @@ internal static class NestTableGumball
       _restoreOnExit = false;
   }
 
-  private static void OnSelectionChanged(object? sender, RhinoObjectSelectionEventArgs e) => QueueRefresh();
-  private static void OnSelectionCleared(object? sender, RhinoDeselectAllObjectsEventArgs e) => QueueRefresh();
-  private static void OnDocumentChanged(object? sender, DocumentEventArgs e) => QueueRefresh();
+  // An open panel already needs the complete selection. Without it the gumball
+  // keeps its lightweight, early-exit query and operates independently.
+  internal static event Action<RhinoDoc>? SelectionRequested;
+  private static void Request(RhinoDoc? doc)
+  {
+    if (doc != null && SelectionRequested is { } request) request(doc);
+    else QueueRefresh();
+  }
+  private static void OnSelectionChanged(object? sender, RhinoObjectSelectionEventArgs e) => Request(e.Document);
+  private static void OnSelectionCleared(object? sender, RhinoDeselectAllObjectsEventArgs e) => Request(e.Document);
+  private static void OnDocumentChanged(object? sender, DocumentEventArgs e) => Request(RhinoDoc.ActiveDoc);
   private static void OnDocumentClosed(object? sender, DocumentEventArgs e)
   {
     if (_documentSerial == e.DocumentSerialNumber) Reset();
   }
   private static void OnAttributesChanged(object? sender, RhinoModifyObjectAttributesEventArgs e)
   {
-    if (e.RhinoObject.IsSelected(true) != 0) QueueRefresh();
+    if (SelectionRequested == null && e.RhinoObject.IsSelected(true) != 0) QueueRefresh();
   }
   private static void OnGroupChanged(object? sender, Rhino.DocObjects.Tables.GroupTableEventArgs e)
   {
-    if (_frames.Count > 0) QueueRefresh();
+    if (SelectionRequested == null && _frames.Count > 0) QueueRefresh();
   }
   private static void OnCommandEnded(object? sender, Rhino.Commands.CommandEventArgs e)
   {
@@ -155,7 +163,7 @@ internal static class NestTableGumball
       try
       {
         var doc = RhinoDoc.ActiveDoc;
-        UpdateSelection(doc, doc?.Objects.GetSelectedObjects(true, true).ToArray() ?? Array.Empty<RhinoObject>());
+        UpdateSelection(doc, doc?.Objects.GetSelectedObjects(true, true) ?? Array.Empty<RhinoObject>());
       }
       catch (Exception ex) { Log.Write("NestTables", $"Could not update table-frame gumball: {ex.Message}"); }
     });

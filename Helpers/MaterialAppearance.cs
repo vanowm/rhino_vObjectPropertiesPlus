@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
@@ -11,37 +10,111 @@ internal static class MaterialAppearance
 {
   // Appearance defaults
   private static readonly Brush FallbackLinkedBrush = SystemColors.HotTrackBrush; // Use the system link color when vTools and its configurable material color are unavailable.
+  internal const int SwatchSize = 12; // Square logical-pixel size, including a one-pixel border.
+  private const double SwatchGap = 4; // Logical pixels between the swatch and material name.
   internal static Brush LinkedBrush()
   {
-    var assembly=AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(item=>item.GetName().Name=="vTools");
-    var property=assembly?.GetType("vTools.MaterialAppearance")?.GetProperty("PatternSmithColor",BindingFlags.Static|BindingFlags.NonPublic);
-    if(property?.GetValue(null) is System.Drawing.Color color)
+    if(VToolsApi.Current?.LinkedColor?.Invoke() is System.Drawing.Color color)
       return new SolidColorBrush(Color.FromArgb(color.A,color.R,color.G,color.B));
     return FallbackLinkedBrush;
   }
-  internal static Action? TryAttachPicker(Eto.Forms.ListControl control,Func<int,string?> linked,Func<string?> selected)
+  internal sealed record PartMaterialChoice(string Name, string? CatalogDescription, int? SwatchArgb)
   {
-    try
+    public bool IsLinked => CatalogDescription != null;
+    public string Description => CatalogDescription ?? "Custom material";
+    public Brush? Swatch { get; } = MakeSwatch(SwatchArgb);
+    public Visibility SwatchVisibility => Swatch == null ? Visibility.Collapsed : Visibility.Visible;
+    public override string ToString() => Name;
+    public bool Equals(PartMaterialChoice? other) => other != null && Name == other.Name &&
+      CatalogDescription == other.CatalogDescription && SwatchArgb == other.SwatchArgb;
+    public override int GetHashCode() => HashCode.Combine(Name, CatalogDescription, SwatchArgb);
+
+    private static Brush? MakeSwatch(int? argb)
     {
-      var assembly=AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(item=>item.GetName().Name=="vTools");
-      var method=assembly?.GetType("vTools.MaterialAppearance")?.GetMethod("AttachPicker",BindingFlags.Static|BindingFlags.NonPublic,
-        null,[typeof(Eto.Forms.ListControl),typeof(Func<int,string>),typeof(Func<string>)],null);
-      return method?.Invoke(null,[control,linked,selected]) as Action;
+      if (argb is not { } value) return null;
+      var color = System.Drawing.Color.FromArgb(value);
+      var brush = new SolidColorBrush(Color.FromArgb(color.A, color.R, color.G, color.B));
+      brush.Freeze();
+      return brush;
     }
-    catch(Exception ex)
+  }
+
+  internal sealed class SelectedMaterialSwatch : Eto.Forms.Drawable
+  {
+    private int? _argb;
+
+    internal SelectedMaterialSwatch()
     {
-      Log.Write("PartData",$"Shared material picker unavailable: {ex.GetBaseException().Message}");
-      return null;
+      Width = Height = SwatchSize;
+      Paint += (_, e) =>
+      {
+        if (_argb is not { } argb) return;
+        var border = SystemColors.ControlDarkColor;
+        var bounds = new Eto.Drawing.RectangleF(0.5f, 0.5f, SwatchSize - 1, SwatchSize - 1);
+        e.Graphics.FillRectangle(Eto.Drawing.Color.FromArgb(argb), bounds);
+        e.Graphics.DrawRectangle(Eto.Drawing.Color.FromArgb(border.R, border.G, border.B), bounds);
+      };
     }
+
+    internal int? Argb
+    {
+      get => _argb;
+      set
+      {
+        if (_argb == value) return;
+        _argb = value;
+        Invalidate();
+      }
+    }
+  }
+
+  internal static void StylePartPicker(System.Windows.Controls.ComboBox combo)
+  {
+    var basis = combo.ItemContainerStyle ?? combo.TryFindResource(typeof(ComboBoxItem)) as Style;
+    var style = new Style(typeof(ComboBoxItem), basis);
+    style.Setters.Add(new Setter(FrameworkElement.ToolTipProperty, new Binding(nameof(PartMaterialChoice.Description))));
+    var linked = new DataTrigger { Binding = new Binding(nameof(PartMaterialChoice.IsLinked)), Value = true };
+    linked.Setters.Add(new Setter(System.Windows.Controls.Control.FontWeightProperty, FontWeights.SemiBold));
+    style.Triggers.Add(linked);
+    var brush = LinkedBrush();
+    foreach (bool selected in new[] { false, true })
+    {
+      var tint = new MultiDataTrigger();
+      tint.Conditions.Add(new Condition(new Binding(nameof(PartMaterialChoice.IsLinked)), true));
+      tint.Conditions.Add(new Condition(new Binding(nameof(ComboBoxItem.IsHighlighted)) { RelativeSource = RelativeSource.Self }, false));
+      tint.Conditions.Add(new Condition(new Binding(nameof(ComboBoxItem.IsSelected)) { RelativeSource = RelativeSource.Self }, selected));
+      if (selected)
+        tint.Conditions.Add(new Condition(new Binding { Path = new PropertyPath(System.Windows.Controls.Primitives.Selector.IsSelectionActiveProperty),
+          RelativeSource = RelativeSource.Self }, false));
+      tint.Setters.Add(new Setter(System.Windows.Controls.Control.ForegroundProperty, brush));
+      style.Triggers.Add(tint);
+    }
+    combo.ItemContainerStyle = style;
+
+    var row = new FrameworkElementFactory(typeof(DockPanel));
+    var swatch = new FrameworkElementFactory(typeof(Border));
+    swatch.SetValue(FrameworkElement.WidthProperty, (double)SwatchSize);
+    swatch.SetValue(FrameworkElement.HeightProperty, (double)SwatchSize);
+    swatch.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, SwatchGap, 0));
+    swatch.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+    swatch.SetValue(Border.BorderBrushProperty, SystemColors.ControlDarkBrush);
+    swatch.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+    swatch.SetBinding(Border.BackgroundProperty, new Binding(nameof(PartMaterialChoice.Swatch)));
+    swatch.SetBinding(UIElement.VisibilityProperty, new Binding(nameof(PartMaterialChoice.SwatchVisibility)));
+    row.AppendChild(swatch);
+    var text = new FrameworkElementFactory(typeof(TextBlock));
+    text.SetBinding(TextBlock.TextProperty, new Binding(nameof(PartMaterialChoice.Name)));
+    row.AppendChild(text);
+    // Keep native editable text/search while giving the popup immutable, data-bound rows.
+    combo.SetCurrentValue(ItemsControl.DisplayMemberPathProperty, string.Empty);
+    TextSearch.SetTextPath(combo, nameof(PartMaterialChoice.Name));
+    combo.ItemTemplate = new DataTemplate { VisualTree = row };
   }
   internal static Eto.Forms.Button? TryCreateManagerButton(Action open)
   {
     try
     {
-      var assembly=AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(item=>item.GetName().Name=="vTools");
-      var method=assembly?.GetType("vTools.MaterialAppearance")?.GetMethod("ManagerButton",BindingFlags.Static|BindingFlags.NonPublic,
-        null,[typeof(Action)],null);
-      return method?.Invoke(null,[open]) as Eto.Forms.Button;
+      return VToolsApi.Current?.ManagerButton?.Invoke(open);
     }
     catch(Exception ex)
     {

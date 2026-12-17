@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Reflection;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
@@ -84,18 +83,16 @@ internal sealed class PartFieldCatalog
     };
   }
 
-  private Assembly? _checkedAssembly;
+  private bool _checkedCatalog;
   private JsonObject? _schema;
 
   internal bool RefreshSchema()
   {
-    if (_checkedAssembly != null) return false;
-    _checkedAssembly = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(assembly => assembly.GetName().Name == "vTools");
-    if (_checkedAssembly == null) return false;
+    if (_checkedCatalog || VToolsApi.Current?.FieldCatalog is not { } discover) return false;
+    _checkedCatalog = true;
     try
     {
-      var discover = _checkedAssembly.GetType("vTools.Commands.vNest")?.GetMethod("GetPartFieldCatalog", Type.EmptyTypes);
-      if (discover?.Invoke(null, null) is string json && JsonNode.Parse(json) is JsonObject schema)
+      if (JsonNode.Parse(discover()) is JsonObject schema)
       { _schema = schema; return true; }
     }
     catch (Exception ex) { Log.Write("PartData", $"vNest field catalog unavailable: {ex.Message}"); }

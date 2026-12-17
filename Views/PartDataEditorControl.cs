@@ -7,6 +7,7 @@ using Rhino;
 using Rhino.DocObjects;
 using vObjectPropertiesPlus.Helpers;
 using Environment = System.Environment;
+using PartMaterialChoice = vObjectPropertiesPlus.Helpers.MaterialAppearance.PartMaterialChoice;
 
 namespace vObjectPropertiesPlus.Views;
 
@@ -15,10 +16,10 @@ internal sealed class PartDataEditorControl : Panel
   private const int LabelWidth = 80;
   private const int FieldWidth = 90;
   private const int RowHeight = 20;
+  private const int MaterialControlGap = 2;
   private const string PlacedFieldTip = "Current placement of a nested copy. Edit the placement in vNest.";
   private const string PlacementUnavailable = "Unavailable"; // No table frame or saved pose metadata was found.
   private const string PlacedNumberFormat = "0.######"; // Table-local coordinates and source-relative angles, up to six decimal places.
-  private const string PatternSmithBrushKey = "vTools.PatternSmithMaterialText"; // Local WPF resource key; color is shared with vSettings when vTools is loaded.
   private readonly DropDown _parts = new() { Height = RowHeight, Width = FieldWidth };
   private readonly Label _error = new() { Wrap = WrapMode.Word, TextColor = Color.FromArgb(175, 40, 35), Visible = false };
   private readonly GridView _grid = new() { AllowMultipleSelection = true, ShowHeader = true };
@@ -41,18 +42,18 @@ internal sealed class PartDataEditorControl : Panel
   private readonly TextBox _name = new() { Height = RowHeight, Width = FieldWidth,
     ToolTip = "Part display name only; empty restores the derived name. Drawing labels and group names are unchanged." };
   private bool _nameDirty;
-  private List<RhinoObject> _selection = new();
+  private SelectionSnapshot _snapshot = SelectionSnapshot.Empty;
+  private IReadOnlyList<RhinoObject> _selection => _snapshot.Objects;
   private IReadOnlyList<PartDataTarget> _targets = Array.Empty<PartDataTarget>();
   private RhinoDoc? _doc;
   private string? _focusedPartKey;
-  private string _targetSignature = "";
-  private string _recordSignature = "";
+  private SelectionKey? _targetSignature;
+  private readonly PartMembershipIndex _membership = new();
+  private Dictionary<string, PartDataStore.PartRecord>? _records;
   private bool _targetsDirty = true;
   private bool _started;
-  private bool _active;
   private bool _updating;
-  private bool _queued;
-  private bool _pending;
+  internal event Action<RhinoDoc>? RefreshRequested;
   private bool _nestValid;
   private bool _hasPlacedSelection;
   private bool _customValid;
@@ -64,12 +65,14 @@ internal sealed class PartDataEditorControl : Panel
   {
     internal ComboBox Input { get; } = input;
     internal Button Manager { get; } = manager;
+    internal MaterialAppearance.SelectedMaterialSwatch SelectedSwatch { get; } = new();
     internal Dictionary<string, JsonObject> Presets { get; } = new(StringComparer.OrdinalIgnoreCase);
-    internal string[] Names { get; set; } = [];
-    internal Action? RefreshPicker { get; set; }
+    internal PartMaterialChoice[] Choices { get; set; } = [];
+    internal IReadOnlyDictionary<string, int> Swatches { get; set; } = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+    internal bool SwatchesRequested { get; set; }
+    internal int SwatchRequestId { get; set; }
+    internal bool PopupOpen => Input.ControlObject is System.Windows.Controls.ComboBox { IsDropDownOpen: true };
     internal System.Windows.Controls.ComboBox? Native { get; set; }
-    internal System.Windows.Media.Brush? OrdinaryBrush { get; set; }
-    internal System.Windows.FontWeight OrdinaryWeight { get; set; }
   }
 
   private sealed class FieldRow(string key, string value)
@@ -91,10 +94,9 @@ internal sealed class PartDataEditorControl : Panel
     _name.KeyDown += (_, e) => { if (e.Key == Keys.Enter) { Run(CommitName); e.Handled = true; } };
     _parts.SelectedIndexChanged += (_, _) =>
     {
-      if (_updating) return;
+      if (_updating || Loading) return;
       _focusedPartKey = _parts.SelectedKey;
       if (string.IsNullOrEmpty(_focusedPartKey)) _focusedPartKey = null;
-      _recordSignature = "";
       RefreshRecords();
       TargetsChanged?.Invoke(this, EventArgs.Empty);
     };
@@ -139,8 +141,10 @@ internal sealed class PartDataEditorControl : Panel
 
   internal Control ResizeTarget => _tabs;
   internal bool HasParts { get; private set; }
+  internal SectionWork Discovery { get; } = new("Part Data");
+  private bool Loading => Discovery.Pending;
   internal event EventHandler? TargetsChanged;
-  internal RhinoObject? FocusedPartBoundary => _started && _active && _doc != null
+  internal RhinoObject? FocusedPartBoundary => _started && !Loading && _doc != null
     && _focusedPartKey != null
     && _targets.FirstOrDefault(target => target.Key == _focusedPartKey) is { } target
       ? _doc.Objects.FindId(target.BoundaryId) : null;
@@ -274,40 +278,86 @@ internal sealed class PartDataEditorControl : Panel
 
   private Control CreateMaterialEditor(PartFieldCatalog.Field field)
   {
-    var input = new ComboBox { Width = FieldWidth - 25, Height = RowHeight, ToolTip = field.Tip };
+    var input = new ComboBox { Width = FieldWidth - 25 - MaterialAppearance.SwatchSize - MaterialControlGap,
+      Height = RowHeight, ToolTip = field.Tip,
+      ItemTextBinding = Binding.Property<PartMaterialChoice, string>(item => item.Name) };
     MaterialEditor? editor = null;
     void OpenManager()=>Run(()=>OpenMaterialManager(editor!,field));
     var manager = MaterialAppearance.TryCreateManagerButton(OpenManager)
-      ?? ToolButton(_icon("Edit"), "Open Material Manager", () => OpenMaterialManager(editor!, field));
+      ?? ToolButton(_icon("EditNestTables"), "Open Material Manager", () => OpenMaterialManager(editor!, field));
     var state = editor = new MaterialEditor(input, manager);
-    input.DropDownOpening += (_, _) => Run(() => { RefreshMaterialChoices(state, field); ConfigureMaterialChoices(state); });
-    input.Load += (_, _) => ConfigureMaterialChoices(state);
-    bool dirty = false;
-    input.TextChanged += (_, _) => { if (!_updating) dirty = true; RefreshMaterialItemStyles(state); };
+    input.Load += (_, _) =>
+    {
+      if (input.ControlObject is not System.Windows.Controls.ComboBox native || ReferenceEquals(state.Native, native)) return;
+      state.Native = native;
+      try { MaterialAppearance.StylePartPicker(native); }
+      catch (Exception ex) { Log.Write("PartData", $"Material picker styling unavailable: {ex.GetBaseException().Message}"); }
+    };
+    bool dirty = false, refreshAfterClose = false, commitQueued = false;
+    uint? displayedDocument = null;
+    string[] displayedKeys = [];
+    // A mouse click can focus the combo before WPF marks its popup open.
+    input.GotFocus += (_, _) => Application.Instance.AsyncInvoke(() =>
+    {
+      if (!input.IsDisposed && !dirty && !state.PopupOpen) Run(() => RefreshMaterialChoices(state, field));
+    });
+    input.TextChanged += (_, _) =>
+    {
+      if (!_updating) dirty = true;
+      RefreshSelectedMaterialSwatch(state);
+    };
+    input.SelectedIndexChanged += (_, _) => { if (!_updating && input.SelectedIndex >= 0) dirty = true; };
     void Commit()
     {
-      if (_updating || !dirty || input.Text == PartDataStore.MixedValue) return;
+      if (_updating || state.PopupOpen || !dirty || input.Text == PartDataStore.MixedValue) return;
       dirty = false;
       string name = PartDataStore.NormalizeMaterial(input.Text);
+      state.Presets.TryGetValue(name, out var recipe);
+      if (recipe?["Name"]?.GetValue<string>() is {} presetName) name = presetName;
       Apply(false, data =>
       {
-        if ((field.Read(data)?.GetValue<string>() ?? "") == name) return;
         field.Write(data, name.Length == 0 ? null : JsonValue.Create(name));
         if (field.RecipeKey is {} recipeKey)
-          data[recipeKey] = name.Length > 0 && state.Presets.TryGetValue(name, out var recipe) ? PartDataStore.Clone(recipe) : null;
+          data[recipeKey] = recipe == null ? null : PartDataStore.Clone(recipe);
       });
     }
-    input.LostFocus += (_, _) => Run(Commit);
-    input.KeyDown += (_, e) => { if (e.Key == Keys.Enter) { Run(Commit); e.Handled = true; } };
+    void QueueCommit()
+    {
+      if (commitQueued || input.IsDisposed) return;
+      commitQueued = true;
+      uint? document = displayedDocument;
+      var keys = displayedKeys;
+      Application.Instance.AsyncInvoke(() =>
+      {
+        commitQueued = false;
+        if (input.IsDisposed || state.PopupOpen) return;
+        if (refreshAfterClose || document != _doc?.RuntimeSerialNumber || !keys.SequenceEqual(TargetKeys()))
+        {
+          refreshAfterClose = dirty = false;
+          _records = null;
+          QueueRefresh();
+        }
+        else Run(Commit);
+        Run(() => PublishMaterialSwatches(state));
+      });
+    }
+    input.DropDownClosed += (_, _) => QueueCommit();
+    input.LostFocus += (_, _) => { if (!state.PopupOpen) QueueCommit(); };
+    input.KeyDown += (_, e) => { if (e.Key == Keys.Enter && !state.PopupOpen) { QueueCommit(); e.Handled = true; } };
     _fieldRefreshers.Add(records =>
     {
+      if (state.PopupOpen) { refreshAfterClose = true; return; }
       LoadMaterials(state, field, records.Select(part => part.Record).ToList());
       input.Text = Common(records, part => field.Read(part.Record)?.GetValue<string>() ?? "");
+      RefreshSelectedMaterialSwatch(state);
+      displayedDocument = _doc?.RuntimeSerialNumber;
+      displayedKeys = records.Select(part => part.Target.Key).ToArray();
       dirty = false;
     });
     _fieldAvailability.Add(() => state.Manager.Enabled = _nestValid && IsMaterialManagerAvailable());
-    return new StackLayout { Orientation = Orientation.Horizontal, Spacing = 2,
-      Items = { new StackLayoutItem(input, true), manager } };
+    return new StackLayout { Orientation = Orientation.Horizontal, Spacing = MaterialControlGap,
+      VerticalContentAlignment = VerticalAlignment.Center,
+      Items = { state.SelectedSwatch, new StackLayoutItem(input, true), manager } };
   }
 
   internal void Start()
@@ -315,14 +365,7 @@ internal sealed class PartDataEditorControl : Panel
     if (_started) return;
     _started = true;
     RhinoDoc.UserStringChanged += OnUserStringChanged;
-    RhinoDoc.GroupTableEvent += OnGroupChanged;
-    RhinoDoc.AddRhinoObject += OnObjectChanged;
-    RhinoDoc.DeleteRhinoObject += OnObjectChanged;
-    RhinoDoc.UndeleteRhinoObject += OnObjectChanged;
-    RhinoDoc.ReplaceRhinoObject += OnObjectReplaced;
-    RhinoDoc.ModifyObjectAttributes += OnAttributesChanged;
-    Rhino.Commands.Command.EndCommand += OnCommandEnded;
-    _targetsDirty = true;
+    InvalidateTargets();
   }
 
   internal void Stop()
@@ -330,56 +373,106 @@ internal sealed class PartDataEditorControl : Panel
     if (!_started) return;
     _started = false;
     RhinoDoc.UserStringChanged -= OnUserStringChanged;
-    RhinoDoc.GroupTableEvent -= OnGroupChanged;
-    RhinoDoc.AddRhinoObject -= OnObjectChanged;
-    RhinoDoc.DeleteRhinoObject -= OnObjectChanged;
-    RhinoDoc.UndeleteRhinoObject -= OnObjectChanged;
-    RhinoDoc.ReplaceRhinoObject -= OnObjectReplaced;
-    RhinoDoc.ModifyObjectAttributes -= OnAttributesChanged;
-    Rhino.Commands.Command.EndCommand -= OnCommandEnded;
-    _pending = false;
+    InvalidateTargets();
     TargetsChanged?.Invoke(this, EventArgs.Empty);
   }
 
-  internal void SetActive(bool active)
+  internal void InvalidateTargets(bool clearMembership = true)
   {
-    _active = active;
-    if (active) { _recordSignature = ""; Update(_doc, _selection); }
-    else TargetsChanged?.Invoke(this, EventArgs.Empty);
+    Discovery.Cancel();
+    _targetsDirty = true;
+    _records = null;
+    if (clearMembership) _membership.Clear();
   }
 
-  internal void Update(RhinoDoc? doc, IReadOnlyList<RhinoObject> selection)
+  internal void InvalidateGroup(int group)
   {
+    if (group < 0) _membership.Clear();
+    else _membership.Invalidate(group);
+    InvalidateTargets(false);
+  }
+
+  internal void Update(RhinoDoc? doc, SelectionSnapshot snapshot)
+  {
+    IReadOnlyList<RhinoObject> selection = snapshot.Objects;
+    Discovery.Cancel();
     bool newDocument = _doc?.RuntimeSerialNumber != doc?.RuntimeSerialNumber;
     bool newSingleObject = selection.Count == 1 && (_selection.Count != 1 || _selection[0].Id != selection[0].Id);
     _doc = doc;
-    _selection = selection.ToList();
-    if (newDocument) _targetsDirty = true;
+    _snapshot = snapshot;
+    if (newDocument) InvalidateTargets();
     if (newDocument || newSingleObject) _focusedPartKey = null;
-    string signature = (doc?.RuntimeSerialNumber ?? 0).ToString(CultureInfo.InvariantCulture) + ":"
-      + string.Join(",", selection.Select(obj => obj.Id.ToString("N") + ":" + obj.RuntimeSerialNumber));
-    if (!_active)
+    if (VToolsApi.Current is not { } tools || (tools.Parts == null && tools.PartSteps == null))
     {
-      HasParts = selection.Any(PartDataTargets.IsCandidate);
+      HasParts = false;
       TargetsChanged?.Invoke(this, EventArgs.Empty);
       return;
     }
+    var signature = snapshot.Key;
     if (doc == null || selection.Count == 0)
     {
       _targets = Array.Empty<PartDataTarget>();
       _targetSignature = signature;
       _focusedPartKey = null;
     }
-    else if (_targetsDirty || signature != _targetSignature)
+    else if (_targetsDirty || !signature.Matches(_targetSignature))
     {
-      var timer = Stopwatch.StartNew();
-      _targets = PartDataTargets.Resolve(doc, selection);
-      if (timer.ElapsedMilliseconds >= 100)
-        Log.Write("PartData", $"Discovery: objects={selection.Count}, parts={_targets.Count}, total={timer.Elapsed.TotalMilliseconds:0.0}ms");
-      _targetsDirty = false;
+      HasParts = selection.Any(obj => obj.ObjectType == ObjectType.Curve || PartDataTargets.IsCandidate(obj));
+      if (HasParts)
+      {
+        Discovery.Request(DiscoverAsync);
+        TargetsChanged?.Invoke(this, EventArgs.Empty);
+        return;
+      }
+      _targets = [];
       _targetSignature = signature;
-      _recordSignature = "";
     }
+    BindTargets();
+  }
+
+  private async Task DiscoverAsync(Func<Task> checkpoint)
+  {
+    if (_doc == null || !_started) return;
+    var snapshot = _snapshot;
+    var timer = Stopwatch.StartNew();
+    try
+    {
+      _membership.Begin(_doc.RuntimeSerialNumber, _doc.ModelAbsoluteTolerance);
+      bool cached = _membership.TryResolve(snapshot.Key, snapshot.OrderedIds, out var targets);
+      if (!cached)
+      {
+        targets = await PartDataTargets.ResolveAsync(_doc, snapshot.Objects, _membership, checkpoint);
+        _membership.RememberSelection(snapshot.Key, targets);
+      }
+      double lookupMs = timer.Elapsed.TotalMilliseconds;
+      var records = new Dictionary<string, PartDataStore.PartRecord>(targets.Count, StringComparer.Ordinal);
+      foreach (var target in targets)
+      {
+        await checkpoint();
+        records.Add(target.Key, PartDataStore.ReadRecord(_doc, target));
+      }
+      await checkpoint();
+      _targets = targets;
+      _targetsDirty = false;
+      _targetSignature = snapshot.Key;
+      BindTargets(records);
+      if (timer.ElapsedMilliseconds >= 20 || cached)
+        Log.Write("PartData", $"objects={snapshot.Objects.Length}, parts={targets.Count}, cached={cached}, "
+          + $"indexed-groups={_membership.GroupCount}, lookup={lookupMs:0.0}ms, records and controls={timer.Elapsed.TotalMilliseconds - lookupMs:0.0}ms");
+    }
+    catch (OperationCanceledException) { throw; }
+    catch
+    {
+      _targetsDirty = true;
+      _targets = [];
+      HasParts = false;
+      TargetsChanged?.Invoke(this, EventArgs.Empty);
+      throw;
+    }
+  }
+
+  private void BindTargets(Dictionary<string, PartDataStore.PartRecord>? prepared = null)
+  {
     HasParts = _targets.Count > 0;
     _updating = true;
     try
@@ -389,7 +482,12 @@ internal sealed class PartDataEditorControl : Panel
       _parts.Enabled = HasParts;
     }
     finally { _updating = false; }
-    RefreshRecords();
+    if (!HasParts) _records = null;
+    else if (_partFields.RefreshSchema() || prepared != null || _records == null)
+    {
+      _records = prepared;
+      RefreshRecords();
+    }
     TargetsChanged?.Invoke(this, EventArgs.Empty);
   }
 
@@ -399,48 +497,37 @@ internal sealed class PartDataEditorControl : Panel
 
   private void RefreshRecords()
   {
-    if (_doc == null) return;
+    if (_doc == null || _targets.Count == 0) return;
+    _records ??= _targets.ToDictionary(target => target.Key,
+      target => PartDataStore.ReadRecord(_doc, target), StringComparer.Ordinal);
     var targets = CurrentTargets();
-    var keys = targets.Select(target => target.Key).ToArray();
-    var nest = new List<JsonObject>();
-    var custom = new List<JsonObject>();
-    string signature = string.Join("|", _targets.Select(target => target.Key + ":"
-      + _doc.Strings.GetValue(PartDataStore.NestSection, target.Key) + ":"
-      + _doc.Strings.GetValue(PartDataStore.CustomSection, target.Key) + ":"
-      + _doc.Strings.GetValue(PartDataStore.NamesSection, target.Key))) + ":" + _focusedPartKey;
-    bool schemaChanged = _partFields.RefreshSchema();
-    if (!schemaChanged && signature == _recordSignature && _recordSignature.Length > 0) return;
-    _recordSignature = signature;
-    var errors = new List<string>();
-    _nestValid = keys.Length > 0; _customValid = keys.Length > 0;
-    foreach (string key in keys)
-    {
-      try { nest.Add(PartDataStore.ReadNest(_doc.Strings.GetValue(PartDataStore.NestSection, key))); }
-      catch (Exception ex) { _nestValid = false; errors.Add(ex.Message); }
-      try { custom.Add(PartDataStore.ReadCustom(_doc.Strings.GetValue(PartDataStore.CustomSection, key))); }
-      catch (Exception ex) { _customValid = false; errors.Add(ex.Message); }
-    }
+    var data = targets.Select(target => _records[target.Key]).ToArray();
+    var nest = data.Select(record => record.Nest).OfType<JsonObject>().ToList();
+    var custom = data.Select(record => record.Custom).OfType<JsonObject>().ToList();
+    var errors = data.SelectMany(record => new[] { record.NestError, record.CustomError }).OfType<string>().ToArray();
+    _nestValid = data.Length > 0 && data.Length == nest.Count;
+    _customValid = data.Length > 0 && data.Length == custom.Count;
     _updating = true;
     try
     {
-      _name.Text = targets.Count == 1 ? targets[0].Name : PartDataStore.MixedValue;
-      _name.Enabled = keys.Length > 0;
-      _name.ReadOnly = keys.Length != 1;
+      _name.Text = data.Length == 1 ? data[0].Name : PartDataStore.MixedValue;
+      _name.Enabled = data.Length > 0;
+      _name.ReadOnly = data.Length != 1;
       _nameDirty = false;
       var fields = _partFields.Discover(nest);
       RefreshPartChoices(fields);
-      var placements = PartDataTargets.ReadPlacements(_doc, targets);
+      var placements = PartDataTargets.ReadPlacements(_doc, targets, _membership);
       _hasPlacedSelection = placements.Count > 0;
       if (_nestValid)
         RefreshFieldEditors(fields, targets.Zip(nest, (target, record) =>
           (target, placements.TryGetValue(target.Key, out var placed) ? PlacedFields(record, placed) : record)).ToArray());
       _fieldHost.Enabled = _nestValid;
       foreach (var refresh in _fieldAvailability) refresh();
-      _reset.Enabled = keys.Any(key => !string.IsNullOrEmpty(_doc.Strings.GetValue(PartDataStore.NestSection, key)));
+      _reset.Enabled = data.Any(record => record.HasNest);
       _reset.Image = _reset.Enabled ? _resetIcon : _disabledResetIcon;
       _add.Enabled = _customValid; _grid.Enabled = _customValid; _search.Enabled = _customValid;
       _error.Text = string.Join(Environment.NewLine, errors.Distinct());
-      _error.Visible = errors.Count > 0;
+      _error.Visible = errors.Length > 0;
       RefreshCustomRows(custom);
     }
     finally { _updating = false; }
@@ -460,25 +547,25 @@ internal sealed class PartDataEditorControl : Panel
 
   private void RefreshPartChoices(IReadOnlyList<PartFieldCatalog.Field> fields)
   {
-    if (_doc == null) return;
+    if (_doc == null || _records == null) return;
     var typeFields = fields.Where(field => field.PartType != null).ToArray();
     var choices = _targets.Select(target =>
     {
       var labels = new List<string>();
       string? explicitType = _doc.Objects.FindId(target.BoundaryId)?.Attributes.GetUserString(PartFieldCatalog.PartTypeAttribute);
       if (!string.IsNullOrWhiteSpace(explicitType)) labels.Add(explicitType);
-      try
+      var data = _records[target.Key];
+      if (data.Nest is { } record)
       {
-        var record = PartDataStore.ReadNest(_doc.Strings.GetValue(PartDataStore.NestSection, target.Key));
         foreach (var field in typeFields)
           if (field.Read(record, SourceMark(target, field)) is JsonValue value && value.TryGetValue<bool>(out bool marked) && marked)
             labels.Add(field.PartType!);
       }
-      catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidOperationException) { }
-      string label = labels.Count == 0 ? target.Name : target.Name + " (" + string.Join(", ", labels.Distinct()) + ")";
+      string name = data.Name;
+      string label = labels.Count == 0 ? name : name + " (" + string.Join(", ", labels.Distinct()) + ")";
       return (target.Key, Label: label);
     }).ToList();
-    if (choices.Count > 1) choices.Insert(0, ("", "All"));
+    if (choices.Count > 1) choices.Insert(0, ("", $"All ({choices.Count})"));
     if (!_partChoices.SequenceEqual(choices))
     {
       _partChoices = choices.ToArray();
@@ -490,7 +577,7 @@ internal sealed class PartDataEditorControl : Panel
   private void RefreshCustomRows(IReadOnlyList<JsonObject>? records = null)
   {
     if (_doc == null || !_customValid) { _grid.DataStore = Array.Empty<FieldRow>(); _delete.Enabled = false; return; }
-    records ??= TargetKeys().Select(key => PartDataStore.ReadCustom(_doc.Strings.GetValue(PartDataStore.CustomSection, key))).ToList();
+    records ??= CurrentTargets().Select(target => _records?.GetValueOrDefault(target.Key)?.Custom).OfType<JsonObject>().ToList();
     var keys = records.SelectMany(data => data.Select(field => field.Key)).Distinct(StringComparer.Ordinal)
       .OrderBy(key => key, StringComparer.CurrentCultureIgnoreCase);
     string search = _search.Text ?? "";
@@ -510,20 +597,21 @@ internal sealed class PartDataEditorControl : Panel
     {
       if (_updating || _doc == null || (custom ? !_customValid : !_nestValid)) return;
       var targets = CurrentTargets().ToDictionary(target => target.Key);
-      PartDataStore.Write(_doc, targets.Keys.ToArray(), custom, (key, data) => edit(targets[key], data),
+      PartDataStore.Write(_doc, targets.Values.ToArray(), custom, (key, data) => edit(targets[key], data),
         custom ? "Properties+ Part Fields" : "Properties+ Part Nesting");
-      _recordSignature = "";
+      _records = null;
       RefreshRecords();
     });
   }
 
   private void Run(Action action)
   {
+    if (Loading) return;
     try { action(); }
     catch (Exception ex)
     {
       Log.Write("PartData", ex.Message);
-      _recordSignature = "";
+      _records = null;
       try { RefreshRecords(); } catch (Exception refreshError) { Log.Write("PartData", refreshError.Message); }
       _error.Text = ex.Message; _error.Visible = true;
     }
@@ -574,8 +662,8 @@ internal sealed class PartDataEditorControl : Panel
   private void ResetNesting()
   {
     if (_doc == null || !HasParts) return;
-    PartDataStore.ResetNest(_doc, TargetKeys());
-    _recordSignature = ""; RefreshRecords();
+    PartDataStore.ResetNest(_doc, CurrentTargets());
+    _records = null; RefreshRecords();
   }
 
   private void CommitName()
@@ -583,8 +671,8 @@ internal sealed class PartDataEditorControl : Panel
     if (_updating || !_nameDirty || _doc == null || CurrentTargets().Count != 1) return;
     _nameDirty = false;
     PartDataStore.Rename(_doc, CurrentTargets()[0].Key, _name.Text);
-    _targetsDirty = true; _recordSignature = "";
-    Update(_doc, _selection);
+    _records = null;
+    RefreshRecords();
   }
 
   private static bool EditDialog(string title, IEnumerable<(string Label, Control Field)> fields)
@@ -617,6 +705,7 @@ internal sealed class PartDataEditorControl : Panel
       throw new InvalidOperationException("vMaterialManager is unavailable. Install or enable a vTools version that includes it.");
     if (!RhinoApp.RunScript("_vMaterialManager", false))
       throw new InvalidOperationException("Rhino could not open vMaterialManager.");
+    editor.SwatchesRequested = false;
     RefreshMaterialChoices(editor, field);
   }
 
@@ -624,7 +713,7 @@ internal sealed class PartDataEditorControl : Panel
   {
     if (_doc == null || CurrentTargets().Count != 1)
       throw new InvalidOperationException("Choose one part to edit " + definition.Label.ToLowerInvariant() + ".");
-    var data = PartDataStore.ReadNest(_doc.Strings.GetValue(PartDataStore.NestSection, CurrentTargets()[0].Key));
+    var data = PartDataStore.ReadNest(PartDataStore.ReadRaw(_doc, PartDataStore.NestSection, CurrentTargets()[0]));
     var boxes = new Dictionary<string, TextBox>();
     foreach (var vector in definition.Vectors)
     {
@@ -658,14 +747,13 @@ internal sealed class PartDataEditorControl : Panel
   private void LoadMaterials(MaterialEditor editor, PartFieldCatalog.Field field, IReadOnlyList<JsonObject> records)
   {
     editor.Presets.Clear();
-    bool sharedLibraryLoaded = LoadMaterialPresets(editor, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+    bool sharedLibraryLoaded = LoadSharedMaterialRecipes(editor) || LoadMaterialPresets(editor, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
       "vTools", "materials.json"), sharedLibrary: true);
     try
     {
       if (!sharedLibraryLoaded)
       {
-        var assembly = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(item => item.GetName().Name == "vTools");
-        string? directory = assembly == null ? null : Path.GetDirectoryName(assembly.Location);
+        string? directory = VToolsApi.Current?.Directory;
         string? path = directory == null ? null : Path.Combine(directory, "vTools.config.json");
         LoadMaterialPresets(editor, path, sharedLibrary: false);
       }
@@ -674,11 +762,86 @@ internal sealed class PartDataEditorControl : Panel
     foreach (var data in records)
       if (field.RecipeKey is {} recipeKey && data[recipeKey] is JsonObject recipe && recipe["Name"] is JsonValue value && value.TryGetValue<string>(out string? name))
         editor.Presets.TryAdd(name, PartDataStore.Clone(recipe));
-    editor.Names = editor.Presets.Keys.Concat(records.Select(data => field.Read(data)?.GetValue<string>() ?? ""))
+    var choices = editor.Presets.Keys.Concat(records.Select(data => field.Read(data)?.GetValue<string>() ?? ""))
       .Where(name => name.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase)
-      .OrderBy(name => name, StringComparer.CurrentCultureIgnoreCase).ToArray();
-    editor.Input.DataStore = editor.Names;
-    RefreshMaterialItemStyles(editor);
+      .OrderBy(name => name, StringComparer.CurrentCultureIgnoreCase)
+      .Select(name => new PartMaterialChoice(name, LinkedMaterialDescription(editor, name), MaterialSwatch(editor, name))).ToArray();
+    if (!editor.Choices.SequenceEqual(choices))
+    {
+      editor.Choices = choices;
+      editor.Input.DataStore = choices;
+    }
+    RequestMaterialSwatches(editor);
+  }
+
+  private static int? MaterialSwatch(MaterialEditor editor, string name) => editor.Swatches.TryGetValue(name, out int color) ? color :
+    editor.Presets.TryGetValue(name, out var recipe) && recipe["ColorArgb"] is JsonValue value && value.TryGetValue<int>(out int stored) ? stored : null;
+
+  private static void RefreshSelectedMaterialSwatch(MaterialEditor editor)
+  {
+    if (editor.Input.IsDisposed || editor.PopupOpen) return;
+    string? name = editor.Input.Text;
+    editor.SelectedSwatch.Argb = string.IsNullOrWhiteSpace(name) || name == PartDataStore.MixedValue
+      ? null : MaterialSwatch(editor, name);
+  }
+
+  private void RequestMaterialSwatches(MaterialEditor editor)
+  {
+    if (editor.SwatchesRequested || editor.Choices.Length == 0) return;
+    var read = VToolsApi.Current?.Swatches;
+    if (read == null) return;
+    editor.SwatchesRequested = true;
+    int requestId = ++editor.SwatchRequestId;
+    var app = Application.Instance;
+    _ = LoadAsync();
+
+    async Task LoadAsync()
+    {
+      try
+      {
+        var colors = await read().ConfigureAwait(false);
+        app.AsyncInvoke(() =>
+        {
+          if (editor.Input.IsDisposed || requestId != editor.SwatchRequestId) return;
+          editor.Swatches = colors;
+          Run(() => PublishMaterialSwatches(editor));
+        });
+      }
+      catch (Exception ex) { Log.Write("PartData", $"Material swatches unavailable: {ex.GetBaseException().Message}"); }
+    }
+  }
+
+  private void PublishMaterialSwatches(MaterialEditor editor)
+  {
+    if (_updating || editor.Input.IsDisposed || editor.PopupOpen) return;
+    RefreshSelectedMaterialSwatch(editor);
+    var choices = editor.Choices.Select(row =>
+    {
+      int? color = MaterialSwatch(editor, row.Name);
+      return color == row.SwatchArgb ? row : new PartMaterialChoice(row.Name, row.CatalogDescription, color);
+    }).ToArray();
+    if (editor.Choices.SequenceEqual(choices)) return;
+    string text = editor.Input.Text;
+    _updating = true;
+    try
+    {
+      editor.Choices = choices;
+      editor.Input.DataStore = choices;
+      editor.Input.Text = text;
+    }
+    finally { _updating = false; }
+  }
+
+  private static bool LoadSharedMaterialRecipes(MaterialEditor editor)
+  {
+    try
+    {
+      if (VToolsApi.Current?.MaterialRecipes?.Invoke() is not string json || JsonNode.Parse(json) is not JsonArray presets) return false;
+      foreach (var recipe in presets.OfType<JsonObject>())
+        if (recipe["Name"]?.GetValue<string>() is { Length: > 0 } name) editor.Presets.TryAdd(name, PartDataStore.Clone(recipe));
+      return true;
+    }
+    catch (Exception ex) { Log.Write("PartData", $"Shared material recipes unavailable: {ex.GetBaseException().Message}"); return false; }
   }
 
   private bool LoadMaterialPresets(MaterialEditor editor, string? path, bool sharedLibrary)
@@ -719,6 +882,8 @@ internal sealed class PartDataEditorControl : Panel
               recipe[field.Item2] = value.GetValue<bool>();
           if (ReadPatternSmithReference(node["patternSmith"], lowerCase: true) is {} reference)
             recipe["PatternSmith"] = reference;
+          if (node["colorArgb"] is JsonValue color && color.TryGetValue<int>(out int argb))
+            recipe["ColorArgb"] = argb;
           var record = PartDataStore.Defaults();
           record["Recipe"] = recipe;
           PartDataStore.ValidateNest(record);
@@ -742,74 +907,22 @@ internal sealed class PartDataEditorControl : Panel
       ? null : new JsonObject { ["Id"] = id, ["Name"] = name, ["Group"] = Text("Group"), ["Catalog"] = catalog };
   }
 
-  private void ConfigureMaterialChoices(MaterialEditor editor)
-  {
-    if (editor.Input.ControlObject is not System.Windows.Controls.ComboBox native) return;
-    if(editor.RefreshPicker==null&&!ReferenceEquals(editor.Native,native))
-      editor.RefreshPicker=MaterialAppearance.TryAttachPicker(editor.Input,
-        index=>index>=0&&index<editor.Names.Length?LinkedMaterialDescription(editor,editor.Names[index]):null,
-        ()=>LinkedMaterialDescription(editor,editor.Input.Text));
-    if (editor.RefreshPicker==null&&!ReferenceEquals(editor.Native, native))
-    {
-      editor.Native = native;
-      editor.OrdinaryBrush=native.Foreground;editor.OrdinaryWeight=native.FontWeight;
-      native.ItemContainerGenerator.StatusChanged += (_, _) => RefreshMaterialItemStyles(editor);
-      var basis = native.ItemContainerStyle ?? native.TryFindResource(typeof(System.Windows.Controls.ComboBoxItem)) as System.Windows.Style;
-      var style = new System.Windows.Style(typeof(System.Windows.Controls.ComboBoxItem), basis);
-      if(editor.OrdinaryBrush!=null)style.Setters.Add(new System.Windows.Setter(System.Windows.Controls.Control.ForegroundProperty,editor.OrdinaryBrush));
-      style.Setters.Add(new System.Windows.Setter(System.Windows.Controls.Control.FontWeightProperty,editor.OrdinaryWeight));
-      var linked = new System.Windows.Trigger { Property = System.Windows.FrameworkElement.TagProperty, Value = true };
-      linked.Setters.Add(new System.Windows.Setter(System.Windows.Controls.Control.FontWeightProperty, System.Windows.FontWeights.SemiBold));
-      style.Triggers.Add(linked);
-      var tint = new System.Windows.MultiTrigger();
-      tint.Conditions.Add(new System.Windows.Condition(System.Windows.FrameworkElement.TagProperty, true));
-      tint.Conditions.Add(new System.Windows.Condition(System.Windows.Controls.ComboBoxItem.IsHighlightedProperty, false));
-      tint.Conditions.Add(new System.Windows.Condition(System.Windows.Controls.ComboBoxItem.IsSelectedProperty, false));
-      tint.Setters.Add(new System.Windows.Setter(System.Windows.Controls.Control.ForegroundProperty, new System.Windows.DynamicResourceExtension(PatternSmithBrushKey)));
-      style.Triggers.Add(tint);
-      var inactive=new System.Windows.MultiTrigger();
-      inactive.Conditions.Add(new System.Windows.Condition(System.Windows.FrameworkElement.TagProperty,true));
-      inactive.Conditions.Add(new System.Windows.Condition(System.Windows.Controls.ComboBoxItem.IsHighlightedProperty,false));
-      inactive.Conditions.Add(new System.Windows.Condition(System.Windows.Controls.Primitives.Selector.IsSelectionActiveProperty,false));
-      inactive.Setters.Add(new System.Windows.Setter(System.Windows.Controls.Control.ForegroundProperty,new System.Windows.DynamicResourceExtension(PatternSmithBrushKey)));
-      style.Triggers.Add(inactive);
-      native.ItemContainerStyle = style;
-    }
-    RefreshMaterialItemStyles(editor);
-  }
-
-  private void RefreshMaterialItemStyles(MaterialEditor editor)
-  {
-    if(editor.RefreshPicker is {} refresh){refresh();return;}
-    if (editor.Input.IsDisposed || editor.Native == null || editor.Native.ItemContainerGenerator.Status == System.Windows.Controls.Primitives.GeneratorStatus.GeneratingContainers) return;
-    var brush=MaterialAppearance.LinkedBrush();editor.Native.Resources[PatternSmithBrushKey]=brush;
-    for (int index = 0; editor.Native.ItemContainerGenerator.Status == System.Windows.Controls.Primitives.GeneratorStatus.ContainersGenerated && index < editor.Names.Length; index++)
-    {
-      if (editor.Native.ItemContainerGenerator.ContainerFromIndex(index) is not System.Windows.Controls.ComboBoxItem item) continue;
-      var description=LinkedMaterialDescription(editor,editor.Names[index]);
-      item.Tag=description!=null;
-      item.ToolTip=description??"Custom material";
-    }
-    bool selected=LinkedMaterialDescription(editor,editor.Input.Text)!=null;
-    editor.Native.SetCurrentValue(System.Windows.Controls.Control.ForegroundProperty,selected?brush:editor.OrdinaryBrush);
-    editor.Native.SetCurrentValue(System.Windows.Controls.Control.FontWeightProperty,selected?System.Windows.FontWeights.SemiBold:editor.OrdinaryWeight);
-  }
-
   private static string? LinkedMaterialDescription(MaterialEditor editor,string? name)=>
     editor.Presets.TryGetValue(name??string.Empty,out var recipe)&&ReadPatternSmithReference(recipe["PatternSmith"]) is {} reference?
       $"PatternSmith: {reference["Name"]!.GetValue<string>()}\n{reference["Group"]!.GetValue<string>()}\nID: {reference["Id"]!.GetValue<string>()}":null;
 
   private void RefreshMaterialChoices(MaterialEditor editor, PartFieldCatalog.Field field)
   {
-    if (_updating || _doc == null || !_nestValid) return;
+    if (_updating || editor.PopupOpen || _doc == null || !_nestValid) return;
     string text = editor.Input.Text;
     bool wasUpdating = _updating;
     _updating = true;
     try
     {
-      LoadMaterials(editor, field, TargetKeys().Select(key => PartDataStore.ReadNest(
-        _doc.Strings.GetValue(PartDataStore.NestSection, key))).ToList());
+      LoadMaterials(editor, field, CurrentTargets().Select(target => PartDataStore.ReadNest(
+        PartDataStore.ReadRaw(_doc, PartDataStore.NestSection, target))).ToList());
       editor.Input.Text = text;
+      RefreshSelectedMaterialSwatch(editor);
     }
     finally { _updating = wasUpdating; }
   }
@@ -819,45 +932,40 @@ internal sealed class PartDataEditorControl : Panel
     if (_doc?.RuntimeSerialNumber == e.Document.RuntimeSerialNumber
       && (e.Key.StartsWith(PartDataStore.NestSection, StringComparison.Ordinal)
         || e.Key.StartsWith(PartDataStore.CustomSection, StringComparison.Ordinal)
-        || e.Key.StartsWith(PartDataStore.NamesSection, StringComparison.Ordinal))
-      && _targets.Any(target => e.Key.EndsWith("\\" + target.Key, StringComparison.Ordinal)))
+        || e.Key.StartsWith(PartDataStore.NamesSection, StringComparison.Ordinal)))
     {
-      if (e.Key.StartsWith(PartDataStore.NamesSection, StringComparison.Ordinal)) _targetsDirty = true;
-      _recordSignature = ""; QueueRefresh();
+      string key = e.Key[(e.Key.LastIndexOf('\\') + 1)..];
+      _membership.RecordChanged(key);
+      bool current = _targets.Any(target => target.Key == key || target.LegacyKeys.Contains(key));
+      if (!Loading && !current && _selection.Count == 0) return;
+      if (Loading || !current) InvalidateTargets(false);
+      _records = null;
+      QueueRefresh();
     }
   }
 
-  private void OnGroupChanged(object? sender, Rhino.DocObjects.Tables.GroupTableEventArgs e)
-    => Invalidate(e.Document);
-  private void OnObjectChanged(object? sender, RhinoObjectEventArgs e)
+  internal bool InvalidateObject(RhinoObject? obj, bool tracked, int[]? previousGroups)
   {
-    var doc = e.TheObject?.Document ?? _doc;
-    if (doc != null) Invalidate(doc);
+    if (obj == null) _membership.Clear();
+    else
+    {
+      var groups = obj.IsDeleted ? [] : obj.Attributes.GetGroupList() ?? [];
+      _membership.Invalidate(obj.Id, groups, previousGroups);
+      if (!tracked && !Loading && !_targets.Any(t => t.Members.Contains(obj.Id))
+        && !groups.Any(_snapshot.Groups.Contains) && previousGroups?.Any(_snapshot.Groups.Contains) != true) return false;
+    }
+    InvalidateTargets(false);
+    return _started && _selection.Count != 0;
   }
-  private void OnObjectReplaced(object? sender, RhinoReplaceObjectEventArgs e) => Invalidate(e.Document);
-  private void OnAttributesChanged(object? sender, RhinoModifyObjectAttributesEventArgs e) => Invalidate(e.Document);
-  private void Invalidate(RhinoDoc doc)
-  {
-    if (_doc?.RuntimeSerialNumber != doc.RuntimeSerialNumber) return;
-    _targetsDirty = true; QueueRefresh();
-  }
-  private void OnCommandEnded(object? sender, Rhino.Commands.CommandEventArgs e)
+
+  internal void CommandEnded()
   {
     foreach (var refresh in _fieldAvailability) refresh();
-    if (_pending) QueueRefresh();
+    if (_partFields.RefreshSchema()) { InvalidateTargets(false); QueueRefresh(); }
   }
+
   private void QueueRefresh()
   {
-    if (!_started || !_active || _queued) return;
-    _queued = true;
-    Application.Instance.AsyncInvoke(() =>
-    {
-      _queued = false;
-      if (!_started || !_active || _doc == null) return;
-      if (RhinoApp.InCommand > 0) { _pending = true; return; }
-      _pending = false;
-      var fresh = _selection.Select(obj => _doc.Objects.FindId(obj.Id)).Where(obj => obj != null).Cast<RhinoObject>().ToList();
-      Update(_doc, fresh);
-    });
+    if (_started && _doc != null) RefreshRequested?.Invoke(_doc);
   }
 }
